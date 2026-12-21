@@ -1,0 +1,49 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  offline-tests:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        python-version: ["3.11", "3.12", "3.13"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: Check install.sh syntax and zero CRLF
+        run: |
+          bash -n install.sh
+          python3 -c '
+          import pathlib, sys
+          bad = [str(p) for p in pathlib.Path(".").rglob("*") if p.is_file() and ".git" not in p.parts and b"\r\n" in p.read_bytes()]
+          assert not bad, f"CRLF found: {bad}"
+          '
+      - name: Run offline unittest suite
+        run: python3 -B -m unittest discover -s tests -v
+      - name: Run offline pytest suite
+        run: |
+          python3 -m pip install pytest
+          pytest -q
+      - name: Verify sdist and non-editable wheel packaging
+        run: |
+          python3 -m pip install build
+          python3 -m build --outdir /tmp/kaze-dist
+          python3 -m venv /tmp/kaze-wheel-venv
+          /tmp/kaze-wheel-venv/bin/pip install --no-deps /tmp/kaze-dist/*.whl
+          /tmp/kaze-wheel-venv/bin/kaze-kit --help
+          /tmp/kaze-wheel-venv/bin/python -c '
+          import pathlib, kaze_kit
+          mb = pathlib.Path(kaze_kit.__file__).parent / "microbench"
+          for fn in ("bw_bench.cu", "gemm_bench.cu", "microarch_bench.cu"):
+              assert (mb / fn).is_file(), f"Missing {fn} in wheel"
+          '
+          mkdir -p /tmp/kaze-sdist-check
+          tar -xzf /tmp/kaze-dist/*.tar.gz -C /tmp/kaze-sdist-check
+          cd /tmp/kaze-sdist-check/kaze_skills-*
+          python3 -B -m unittest discover -s tests -v

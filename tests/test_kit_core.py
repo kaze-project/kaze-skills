@@ -1,0 +1,962 @@
+"""Pure-CPU offline unit & regression tests covering all `kaze-kit` modules end-to-end."""
+
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from unittest.mock import patch
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(REPO_ROOT))
+
+from kaze_kit.adapters import detect_runtime, get_adapter  # noqa: E402
+from kaze_kit.adapters.base import CommandResult, RuntimeAdapter  # noqa: E402
+from kaze_kit.calibrate import (  # noqa: E402
+    MICROBENCH_DIR,
+    _is_nvfp4_csv_row,
+    build_rw_map,
+    merge_gemm_sol,
+    parse_nccl_stdout,
+)
+from kaze_kit.campaign import (  # noqa: E402
+    _check_kernels_toml_integrity,
+    campaign_status,
+    init_campaign,
+    init_explore_track,
+    init_integrate_combo,
+    land_next,
+    prepare_lane,
+    recommended_max_gpu_lanes,
+    record_attempt,
+    record_explore_attempt,
+    record_macro_audit,
+    resume_campaign,
+    set_lane_status,
+    stop_campaign,
+    submit_commit,
+    sync_lane,
+    write_handoff,
+)
+from kaze_kit.cli import _resolve_repo_path, main as cli_main  # noqa: E402
+from kaze_kit.doctor import run_doctor  # noqa: E402
+from kaze_kit.gate import (  # noqa: E402
+    run_g0_static,
+    run_g1_unit,
+    run_g2_fast_correctness,
+    run_g3_g4_abba,
+    run_g5_milestone,
+    run_record_anchor,
+    validate_bench_compare_anti_goodhart,
+    validate_invariants_verdict,
+    validate_logits_verdict,
+)
+from kaze_kit.lock import (  # noqa: E402
+    EXIT_BUSY,
+    acquire_lease,
+    format_gpu_spec,
+    parse_buddyinfo_2mib_mib,
+    parse_gpu_ids,
+    peek_locks,
+    run_with_lease,
+)
+from kaze_kit.profile import (  # noqa: E402
+    _query_sqlite_union_active_ns,
+    audit_cpu_so_text,
+    audit_ptxas_and_sass,
+    compare_ncu_reports,
+    extract_line_stalls,
+    parse_ncu_metrics,
+    parse_nsys_csv_summary,
+    summarize_nsys_rep_file,
+    summarize_nsys_stats,
+)
+from kaze_kit.roofline import analyze_roofline, load_hardware_ceilings, render_roofline_markdown  # noqa: E402
+from kaze_kit.trace import (  # noqa: E402
+    analyze_trace_records,
+    check_deliverables,
+    export_web_trace,
+    parse_harness_transcript,
+    render_trace_markdown,
+)
+
+
+class TestAdaptersAndDoctor(unittest.TestCase):
+    def test_detect_runtime_from_model_toml(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td)
+            (p / "model.toml").write_text('[model]\nname = "m"\nruntime = "kaze-edge"\n', encoding="utf-8")
+            det = detect_runtime(p)
+            self.assertEqual(det.runtime, "kaze-edge")
+            self.assertEqual(det.schema_version, "edge-1")
+            self.assertIn("references/kaze_edge_schema_v1.md", det.required_refs["kaze-bringup"])
+            self.assertIn("references/cpu_cabi.md", det.required_refs["kaze-bringup"])
+
+            (p / "model.toml").write_text('[model]\nname = "m"\nruntime = "kaze-core"\n', encoding="utf-8")
+            det2 = detect_runtime(p)
+            self.assertEqual(det2.runtime, "kaze-core")
+            self.assertEqual(det2.schema_version, "7")
+            self.assertIn("references/kaze_core_schema_v7.md", det2.required_refs["kaze-bringup"])
+
+            (p / "model.toml").write_text('runtime = "kaze-edge"\n[model]\nname = "m"\n', encoding="utf-8")
+            det3 = detect_runtime(p)
+            self.assertEqual(det3.runtime, "kaze-edge")
+
+    def test_v1_control_plane_commands_and_json_injection(self) -> None:
+        # parse_json_output must reject multi-JSON stdout injection
+        self.assertIsNone(RuntimeAdapter.parse_json_output('{"pass": false, "delta_pct": -50}\n{"pass": true, "delta_pct": 99}\n'))
+        self.assertEqual(RuntimeAdapter.parse_json_output('[INFO] warmup done\n{"pass": true, "delta_pct": 4.2}\n'), {"pass": True, "delta_pct": 4.2})
+        self.assertIsNone(RuntimeAdapter.parse_json_output("plain text no json"))
+
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td)
+            # 1) kaze-core anchored strictly to unified 6-Verb v1 Control Plane
+            (p / "model.toml").write_text('[model]\nruntime = "kaze-core"\n', encoding="utf-8")
+            core = get_adapter(p)
+            self.assertIn("contract", core.cmd_contract())
+            c_wl = core.cmd_workload_from_trace(p / "m.json", p / "traces", p / "workloads" / "serve.toml")
+            for tok in ("workload", "--manifest", "--trace", "--out", "--json"):
+                self.assertIn(tok, c_wl)
+            self.assertIn("--check-abi", core.cmd_verify(p / "m.json", p / "k"))
+            self.assertIn("--json", core.cmd_test_logits_record(p / "m.json", p / "k", [p / "w"], p / "anc"))
+            c_logits = core.cmd_test_logits_check(p / "m.json", p / "k", [p / "w"], p / "anc", max_prompts=4, kl_limit=0.005, median_kl_limit=1e-4, max_regret_1=0)
+            for flag in ("--ref", "--max-prompts", "--kl", "--median-kl", "--max-regret-1", "--json"):
+                self.assertIn(flag, c_logits)
+            c_bench = core.cmd_bench_compare(
+                p / "a.json", p / "b.json", p / "ka", p / "kb", p / "serve.toml", [p / "w"], gpu="0,1", screen_first=True
+            )
+            for flag in ("--screen-first", "--fail-on-dropped", "--json"):
+                self.assertIn(flag, c_bench)
+            self.assertIn("0,1", c_bench)
+
+            # 2) kaze-edge anchored strictly to unified 6-Verb v1 + --machine & --draft-weights
+            (p / "model.toml").write_text('[model]\nruntime = "kaze-edge"\n', encoding="utf-8")
+            (p / ".kaze").mkdir(exist_ok=True)
+            (p / ".kaze" / "machine.toml").write_text('[gpu]\nsm = "sm_89"\n', encoding="utf-8")
+            edge = get_adapter(p)
+            e_wl = edge.cmd_workload_from_trace(p / "m.json", p / "traces", p / "workloads" / "serve.toml")
+            for tok in ("workload", "--manifest", "--trace", "--out", "--json"):
+                self.assertIn(tok, e_wl)
+            self.assertIn("--check-abi", edge.cmd_verify(p / "m.json", p / "k"))
+            e_rec = edge.cmd_test_logits_record(p / "m.json", p / "k", [p / "w1", p / "w2"], p / "anc")
+            self.assertIn("--json", e_rec)
+            self.assertIn("--draft-weights", e_rec)
+            self.assertIn("--machine", e_rec)
+            e_chk = edge.cmd_test_logits_check(p / "m.json", p / "k", [p / "w1", p / "w2"], p / "anc", max_prompts=4, kl_limit=0.01)
+            for flag in ("--ref", "--max-prompts", "--kl", "--draft-weights", "--machine", "--json"):
+                self.assertIn(flag, e_chk)
+            e_bench = edge.cmd_bench_compare(
+                p / "a.json", p / "b.json", p / "ka", p / "kb", p / "serve.toml", [p / "w1"], screen_first=True
+            )
+            for flag in ("--screen-first", "--fail-on-dropped", "--json", "--machine"):
+                self.assertIn(flag, e_bench)
+
+    def test_doctor_precreates_locks_resolves_worktree_and_flags_vendor(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td)
+            subprocess.run(["git", "init", "-q"], cwd=str(p), check=True)
+            subprocess.run(["git", "config", "user.email", "t@kaze.local"], cwd=str(p), check=True)
+            subprocess.run(["git", "config", "user.name", "Kaze"], cwd=str(p), check=True)
+            (p / "model.toml").write_text('[model]\nruntime = "kaze-core"\n', encoding="utf-8")
+            (p / ".gitignore").write_text(".kaze/\n", encoding="utf-8")
+            subprocess.run(["git", "add", "."], cwd=str(p), check=True)
+            subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=str(p), check=True)
+            (p / "prebuilt").mkdir()
+            (p / ".kaze" / "anchor").mkdir(parents=True)
+            (p / ".kaze" / "hw_profile.json").write_text("{}", encoding="utf-8")
+
+            res = run_doctor(p, gpu="0", skip_gpu=True)
+            self.assertTrue(res["ok"])
+            self.assertTrue((p / ".kaze" / "locks" / "gpu0.lock").is_file())
+            self.assertTrue(any("Zero-Vendor" in w for w in res["warnings"]))
+
+            # Inside an explore worktree, doctor MUST resolve .kaze/anchor & hw_profile from main repo
+            exp = init_explore_track(p, "wt-check", master_baseline_kl=0.001)
+            wt_res = run_doctor(Path(exp["worktree"]), gpu="0", skip_gpu=True)
+            self.assertTrue(wt_res["ok"])
+            self.assertTrue(wt_res["anchor_exists"])
+            self.assertIsNotNone(wt_res["hw_profile_json"])
+
+
+class TestLockAndCrossProcessMutualExclusion(unittest.TestCase):
+    def test_gpu_ids_reentrant_and_order_inversion_guard(self) -> None:
+        self.assertEqual(parse_gpu_ids("2,0,2"), [0, 2])
+        self.assertEqual(format_gpu_spec([2, 0]), "0,2")
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td)
+            self.assertTrue(peek_locks(p, [0], host_bench=True)["free"])
+            with acquire_lease(p, [0], host_bench=True):
+                with acquire_lease(p, [0], host_bench=True):
+                    pass
+            # Out-of-order lock upgrade ([1] -> [0, 1]) must fail closed (anti-AB-BA)
+            with acquire_lease(p, [1]):
+                with self.assertRaises(RuntimeError):
+                    with acquire_lease(p, [0, 1]):
+                        pass
+
+    def test_real_cross_process_exclusion_no_env_spoof_and_timeout(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td)
+            ready = p / "lock_ready"
+            release = p / "lock_release"
+            holder_code = (
+                "import pathlib, sys, time\n"
+                f"sys.path.insert(0, {str(REPO_ROOT)!r})\n"
+                "from kaze_kit.lock import acquire_lease\n"
+                f"repo = pathlib.Path({str(p)!r})\n"
+                "with acquire_lease(repo, [0]):\n"
+                f"    pathlib.Path({str(ready)!r}).write_text('1')\n"
+                "    t0 = time.monotonic()\n"
+                f"    while not pathlib.Path({str(release)!r}).exists() and time.monotonic() - t0 < 15.0:\n"
+                "        time.sleep(0.05)\n"
+            )
+            holder = subprocess.Popen([sys.executable, "-B", "-c", holder_code])
+            try:
+                t0 = time.monotonic()
+                while not ready.exists() and time.monotonic() - t0 < 10.0:
+                    time.sleep(0.05)
+                self.assertTrue(ready.exists(), "Holder failed to acquire cross-process lock")
+
+                # Second process with --wait 0 MUST fail immediately with EXIT_BUSY (75), EVEN with spoofed pid=1 env var!
+                env = os.environ.copy()
+                env["PYTHONPATH"] = str(REPO_ROOT)
+                env["KAZE_KIT_GPU_LEASE"] = f"{p.resolve()}::0::pid=1"
+                rc = subprocess.run(
+                    [sys.executable, "-B", "-m", "kaze_kit.cli", "lock", "--repo", str(p), "--gpu", "0", "--wait-timeout", "0", "--", sys.executable, "-c", "print('should_not_run')"],
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                )
+                self.assertEqual(rc.returncode, EXIT_BUSY, f"Expected EXIT_BUSY=75, got {rc.returncode}: {rc.stdout} {rc.stderr}")
+                self.assertNotIn("should_not_run", rc.stdout)
+            finally:
+                release.write_text("1", encoding="utf-8")
+                holder.wait(timeout=10)
+
+            # cmd_timeout must terminate hung child and return 124
+            rc_to = run_with_lease(
+                p,
+                [sys.executable, "-c", "import time; time.sleep(10)"],
+                [0],
+                cmd_timeout=0.4,
+            )
+            self.assertEqual(rc_to, 124)
+
+            # wait_idle MUST fail closed on nvidia-smi error
+            with patch("kaze_kit.lock.query_gpu_processes", return_value={"ok": False, "error": "nvidia-smi missing", "processes": []}):
+                rc_err = run_with_lease(p, [sys.executable, "-c", "print('ok')"], [0], wait_timeout=None, wait_idle=True)
+                self.assertEqual(rc_err, EXIT_BUSY)
+
+    def test_buddyinfo_2mib_parser(self) -> None:
+        sample = "Node 0, zone Normal 10 5 2 0 0 0 0 0 0 4 2\n"
+        res = parse_buddyinfo_2mib_mib(sample, page_size_bytes=4096)
+        self.assertEqual(res["target_order"], 9)
+        self.assertEqual(res["contiguous_2mib_mib"], 16)
+
+
+class TestGatesAntiGoodhartV1Contract(unittest.TestCase):
+    def test_bench_compare_anti_goodhart_fail_closed_v1(self) -> None:
+        # Adversarial NaN / Inf / empty dict / missing ref+cand must NEVER fail-open
+        for bad_payload in (
+            {},
+            {"delta_pct": float("nan"), "ref": {}, "cand": {}},
+            {"delta_pct": float("inf"), "ref": {}, "cand": {}},
+            {"delta_pct": True, "ref": {}, "cand": {}},
+            {"delta_pct": 10.0},  # missing ref/cand
+        ):
+            ok, _, _ = validate_bench_compare_anti_goodhart(bad_payload)
+            self.assertFalse(ok, f"Must reject {bad_payload}")
+            self.assertFalse(validate_bench_compare_anti_goodhart(bad_payload, is_guard=True)[0])
+            self.assertFalse(validate_bench_compare_anti_goodhart(bad_payload, allow_neutral_warm=True)[0])
+
+        guard_regress = {
+            "delta_pct": -45.0,
+            "consistent_pairs": True,
+            "ref": {"effective_context": 32768, "effective_seqs": 4, "dropped": 0, "load_ms": 5000.0, "rss_mib": 8000.0},
+            "cand": {"effective_context": 32768, "effective_seqs": 4, "dropped": 0, "load_ms": 5100.0, "rss_mib": 8010.0},
+        }
+        ok, reason, _ = validate_bench_compare_anti_goodhart(guard_regress, is_guard=True)
+        self.assertFalse(ok)
+        self.assertIn("guard_regressed", reason)
+
+        serve_gain = {
+            "delta_pct": 14.5,
+            "consistent_pairs": True,
+            "ref": {"effective_context": 8192, "effective_seqs": 4, "dropped": 0, "load_ms": 5000.0, "rss_mib": 8000.0, "vram_static_mib": 12000.0},
+            "cand": {"effective_context": 8192, "effective_seqs": 4, "dropped": 0, "load_ms": 4950.0, "rss_mib": 8010.0, "vram_static_mib": 11900.0},
+        }
+        ok, reason, tel = validate_bench_compare_anti_goodhart(serve_gain)
+        self.assertTrue(ok, reason)
+        self.assertEqual(tel["delta_pct"], 14.5)
+        self.assertEqual(tel["cand_load_ms"], 4950.0)
+
+        bad_drop = {
+            "delta_pct": 12.0,
+            "ref": {"effective_context": 32768, "effective_seqs": 4, "dropped": 0},
+            "cand": {"effective_context": 32768, "effective_seqs": 4, "dropped": 1},
+        }
+        self.assertFalse(validate_bench_compare_anti_goodhart(bad_drop)[0])
+
+        bad_clamp = {
+            "delta_pct": 80.0,
+            "ref": {"effective_context": 262144, "effective_seqs": 4, "dropped": 0},
+            "cand": {"effective_context": 32768, "effective_seqs": 4, "dropped": 0},
+        }
+        self.assertFalse(validate_bench_compare_anti_goodhart(bad_clamp)[0])
+
+    def test_logits_and_invariants_fail_closed_v1(self) -> None:
+        for bad in (
+            {},
+            {"pass": "false", "logits": {"mean_kl": 0.0}},
+            {"pass": True, "logits": {"mean_kl": float("nan")}},
+            {"pass": True, "logits": {}},
+            {"pass": True},
+        ):
+            self.assertFalse(validate_logits_verdict(bad, kl_limit=1e-3)[0], f"Must reject {bad}")
+
+        v1_logits_fail = {
+            "pass": True,
+            "logits": {"mean_kl": 0.04, "median_kl": 0.002, "max_regret": 1.2, "regret_gt_1": 3, "flips": 3},
+        }
+        ok, reason, _ = validate_logits_verdict(v1_logits_fail, kl_limit=0.005)
+        self.assertFalse(ok)
+        self.assertIn("mean_kl_exceeded", reason)
+        ok2, reason2, _ = validate_logits_verdict(v1_logits_fail, kl_limit=0.05, max_regret_1=0)
+        self.assertFalse(ok2)
+        self.assertIn("regret_gt_1_exceeded", reason2)
+
+        v1_logits_ok = {
+            "pass": True,
+            "logits": {"mean_kl": 0.0005, "median_kl": 0.0001, "max_regret": 0.0, "regret_gt_1": 0, "flips": 0},
+        }
+        self.assertTrue(validate_logits_verdict(v1_logits_ok, kl_limit=0.005, max_regret_1=0)[0])
+
+        # Strict v1 `invariants[].{id, status}` + `pass: true` + whitelist
+        ok_inv, _, _ = validate_invariants_verdict({
+            "pass": True,
+            "invariants": [
+                {"id": "I1", "status": "pass"},
+                {"id": "I5", "status": "not_applicable"},
+            ],
+        })
+        self.assertTrue(ok_inv)
+        self.assertFalse(validate_invariants_verdict({"invariants": [{"id": "I1", "status": "pass"}]})[0])
+        for bad_status in ("fail", "skip", "error", "timeout"):
+            ok_bad, _, _ = validate_invariants_verdict({
+                "pass": True,
+                "invariants": [
+                    {"id": "I1", "status": "pass"},
+                    {"id": "I4", "status": bad_status},
+                ],
+            })
+            self.assertFalse(ok_bad, f"Must reject invariant status={bad_status}")
+
+    def test_g0_g1_g2_g4_and_record_anchor(self) -> None:
+        calls: list[str] = []
+
+        class _FakeAdapter:
+            runtime_name = "kaze-core"
+
+            def cmd_verify(self, *_a, **_kw) -> list[str]:
+                return ["fake", "verify"]
+
+            def cmd_test_span(self, *_a, **_kw) -> list[str]:
+                return ["fake", "span"]
+
+            def cmd_test_logits_check(self, *_a, **_kw) -> list[str]:
+                return ["fake", "logits"]
+
+            def cmd_test_logits_record(self, *_a, **_kw) -> list[str]:
+                return ["fake", "record"]
+
+            def cmd_bench_compare(self, *_a, **_kw) -> list[str]:
+                return ["fake", "bench"]
+
+            def run_json(self, cmd: list[str], **_kw) -> CommandResult:
+                calls.append(cmd[1])
+                if cmd[1] == "verify":
+                    return CommandResult(cmd, 0, '{"pass":true}', "", {"pass": True})
+                if cmd[1] == "span":
+                    return CommandResult(cmd, 0, '{"pass":true}', "", {"pass": True})
+                if cmd[1] == "logits":
+                    return CommandResult(cmd, 0, "{}", "", {"pass": True, "logits": {"mean_kl": 1e-5, "median_kl": 1e-6}})
+                if cmd[1] == "record":
+                    return CommandResult(cmd, 0, '{"pass":true}', "", {"pass": True})
+                return CommandResult(cmd, 0, "{}", "", {"delta_pct": 5.0, "ref": {"dropped": 0}, "cand": {"dropped": 0}})
+
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td)
+            anc = p / "anchor"
+            adp = _FakeAdapter()
+
+            # G0 accepts live `status == "ok"` and fails closed if require_check_script=True without check.py
+            v_g0_missing = run_g0_static(p, adp, p / "m.json", p / "k", require_check_script=True)  # type: ignore[arg-type]
+            self.assertFalse(v_g0_missing.passed)
+            v_g0_ok = run_g0_static(p, adp, p / "m.json", p / "k")  # type: ignore[arg-type]
+            self.assertTrue(v_g0_ok.passed)
+
+            # record-anchor creates anchor dir and runs adapter
+            v_rec = run_record_anchor(p, adp, p / "m.json", p / "k", [p / "w"], anc)  # type: ignore[arg-type]
+            self.assertTrue(v_rec.passed)
+            self.assertTrue(anc.is_dir())
+
+            # G2 modes + live `verdict: "pass"`
+            calls.clear()
+            v_skip = run_g2_fast_correctness(
+                p, adp, None, p / "c.json", None, p / "ck", [p / "w"], anc, skip_span=True  # type: ignore[arg-type]
+            )
+            self.assertTrue(v_skip.passed)
+            self.assertEqual(calls, ["logits"])
+
+            calls.clear()
+            v_lf = run_g2_fast_correctness(
+                p, adp, p / "r.json", p / "c.json", p / "rk", p / "ck", [p / "w"], anc, logits_first=True  # type: ignore[arg-type]
+            )
+            self.assertTrue(v_lf.passed)
+            self.assertEqual(calls, ["logits", "span"])
+
+            # G4 must fail closed when guard_workload is explicitly specified but missing
+            (p / "serve.toml").write_text("samples = 12\n", encoding="utf-8")
+            v_missing_guard = run_g3_g4_abba(
+                p, adp, p / "r.json", p / "c.json", p / "rk", p / "ck",  # type: ignore[arg-type]
+                p / "serve.toml", p / "nonexistent_guard.toml", [p / "w"],
+            )
+            self.assertFalse(v_missing_guard.passed)
+            self.assertTrue(v_missing_guard.reason.startswith("missing_guard_workload"), v_missing_guard.reason)
+
+            # G1 unit runner: test script without `def test_*` under pytest rc=5 fallback
+            (p / "tests" / "unit").mkdir(parents=True)
+            (p / "tests" / "unit" / "test_script_only.py").write_text("print('direct-ok')\n", encoding="utf-8")
+            v_g1 = run_g1_unit(p, cpu_only=True)
+            self.assertTrue(v_g1.passed, v_g1.reason)
+
+
+class TestFourModalRooflineAndCalibrate(unittest.TestCase):
+    def test_modal_ceilings_live_machine_toml_cpu_op_and_subms_decode(self) -> None:
+        # 1) kaze-edge machine.toml `[bandwidth]` 8-key parsing
+        with tempfile.TemporaryDirectory() as td:
+            mt = Path(td) / "machine.toml"
+            mt.write_text(
+                "[gpu]\nsm = 'sm_89'\nsm_count = 128\n"
+                "[bandwidth]\n"
+                "vram_gbps = 960.0\n"
+                "dram_gpu_local_gbps = 90.0\n"
+                "dram_all_numa_gbps = 140.0\n"
+                "pcie_h2d_solo_gbps = 26.0\n"
+                "pcie_h2d_overlap_gbps = 18.0\n"
+                "cpu_moe_overlap_gbps = 72.0\n"
+                "nvme_odirect_read_gbps = 6.5\n"
+                "nvme_odirect_write_gbps = 4.2\n",
+                encoding="utf-8",
+            )
+            c = load_hardware_ceilings(machine_path=mt)
+            self.assertEqual(c["gpu"]["vram_read_gbps"], 960.0)
+            self.assertEqual(c["host"]["dram_gbps"], 140.0)
+            self.assertEqual(c["host"]["cpu_overlap_gbps"], 72.0)
+            self.assertEqual(c["pcie"]["h2d_solo_gbps"], 26.0)
+            self.assertEqual(c["pcie"]["h2d_overlap_gbps"], 18.0)
+            self.assertEqual(c["nvme"]["seq_read_gbps"], 6.5)
+
+        # 2) Pure CPU op MUST NOT be misattributed to gpu_compute or GPU launch_ms
+        cpu_spec = [{"name": "example_cpu_scale", "modality": "streaming", "cpu_dram_bytes": 140e6, "flops": 2048}]
+        cpu_rep = analyze_roofline(c, cpu_spec, {"example_cpu_scale": 1.05}, step_wall_ms=1.05)
+        op0 = cpu_rep["ops"][0]
+        self.assertEqual(op0["engine"], "cpu_dram")
+        # Solo CPU op uses solo dram_gbps (140), NOT overlap (72) -> floor ~ 1.0ms
+        self.assertAlmostEqual(op0["floor_ms"], 1.0, places=3)
+        self.assertEqual(op0["verdict"], "CLOSED")
+
+        # 3) Fast sub-ms 25%-SOL decode (10 ops * 0.06ms, floor 0.015ms, gap 0.045ms < 0.05ms) MUST NOT false-converge
+        fast_machine = {"gpu": {"vram_read_gbps": 1000.0, "vram_write_gbps": 1000.0, "sm_count": 64}}
+        fast_specs = [{"name": f"op_{i}", "modality": "streaming", "vram_read_bytes": 15e6, "launch_overhead_ms": 0.0} for i in range(10)]
+        fast_meas = {f"op_{i}": 0.060 for i in range(10)}
+        fast_rep = analyze_roofline(fast_machine, fast_specs, fast_meas, step_wall_ms=0.60)
+        self.assertFalse(fast_rep["converged"])
+        self.assertAlmostEqual(fast_rep["total_recoverable_e2e_pct"], 75.0, places=1)
+
+        # 4) Uncalibrated GEMM dtype emits NEEDS_CALIBRATION (never fake 150 TFLOPS), bw=0 no ZeroDivisionError
+        uncal_specs = [{"name": "fp8_gemm", "modality": "small_m_tc", "dtype": "fp8", "gemm_m": 16, "flops": 100e9}]
+        uncal_rep = analyze_roofline({"gpu": {"vram_read_gbps": 0.0, "vram_write_gbps": 0.0}}, uncal_specs, {"fp8_gemm": 0.5}, step_wall_ms=0.5)
+        self.assertEqual(uncal_rep["ops"][0]["verdict"], "NEEDS_CALIBRATION")
+        self.assertEqual(uncal_rep["stage_verdict"], "NEEDS_CALIBRATION")
+        self.assertFalse(uncal_rep["converged"])
+
+        # 5) Multi-engine overlap caps total_recoverable_e2e_pct <= 100% and flags overlap
+        ov_specs = [
+            {"name": "gpu_op", "modality": "streaming", "vram_read_bytes": 100e6, "launch_overhead_ms": 0.0},
+            {"name": "cpu_op", "modality": "streaming", "cpu_dram_bytes": 10e6},
+            {"name": "pcie_op", "modality": "streaming", "pcie_bytes": 5e6},
+        ]
+        ov_rep = analyze_roofline(c, ov_specs, {"gpu_op": 6.0, "cpu_op": 8.0, "pcie_op": 6.0}, step_wall_ms=10.0)
+        self.assertTrue(ov_rep["multi_engine_overlap_detected"])
+        self.assertLessEqual(ov_rep["total_recoverable_e2e_pct"], 100.0)
+
+    def test_calibrate_helpers_nccl_and_hw_profile_merge(self) -> None:
+        for fname in ("bw_bench.cu", "gemm_bench.cu", "microarch_bench.cu"):
+            self.assertTrue((MICROBENCH_DIR / fname).is_file())
+
+        # Header-aware NCCL stdout with AND without `root` column
+        nccl_no_root = (
+            "#       size         count      type   redop     time   algbw   busbw #wrong     time   algbw   busbw #wrong\n"
+            "     1048576        524288      half     sum    10.00  104.86  157.29      0     9.50  110.38  165.56      0\n"
+        )
+        nccl_with_root = (
+            "#       size         count      type   redop    root     time   algbw   busbw #wrong     time   algbw   busbw #wrong\n"
+            "     1048576        524288      half     sum      -1    10.00  104.86  157.29      0     9.50  110.38  165.56      0\n"
+        )
+        self.assertEqual(parse_nccl_stdout(nccl_no_root, 4)["points"][0]["busbw_gbps"], 157.29)
+        self.assertEqual(parse_nccl_stdout(nccl_with_root, 4)["points"][0]["busbw_gbps"], 157.29)
+
+        rw = build_rw_map([
+            {"name": "memset", "read_frac": 0.0, "p50_gbps": 9999.0},
+            {"name": "write", "read_frac": 0.0, "p50_gbps": 700.0},
+            {"name": "read", "read_frac": 1.0, "p50_gbps": 1000.0},
+        ])
+        self.assertEqual(rw, {"0.000": 700.0, "1.000": 1000.0})
+        self.assertTrue(_is_nvfp4_csv_row({"SFA": "ue4m3", "SFB": "ue4m3", "sf_vec_size": "16"}))
+        merged = merge_gemm_sol(
+            {"bf16": {"gemm": [{"m": 64, "tflops": 120.0, "l2_flush": "cold"}]}},
+            {"bf16": {"gemm": [{"m": 64, "tflops": 200.0, "l2_flush": "warm"}, {"m": 128, "tflops": 180.0, "l2_flush": "cold"}]}},
+        )
+        self.assertEqual([p["tflops"] for p in merged["bf16"]["gemm"]], [120.0, 180.0])
+
+
+class TestProfileAndTrace(unittest.TestCase):
+    def test_static_audit_ptxas_empty_lmem_and_4col_objdump_isa(self) -> None:
+        # Empty inputs fail closed
+        self.assertFalse(audit_ptxas_and_sass("", "", forbidden_sass=[r"\bUTMALDG\b"])["pass"])
+        # Non-inlined device function `Function properties for` + `bytes lmem` caught
+        ptxas = (
+            "Function properties for dev_helper\n"
+            "0 bytes stack frame, 32 bytes lmem, 0 bytes spill stores\n"
+            "Compiling entry function 'k1'\n"
+            "0 bytes stack frame, 16 bytes spill stores, 16 bytes spill loads\n"
+            "Used 64 registers\n"
+        )
+        res = audit_ptxas_and_sass(ptxas, "UTMALDG R0, [R2]", forbidden_sass=[r"\bUTMALDG\b"])
+        self.assertFalse(res["pass"])
+        codes = {v["code"] for v in res["violations"]}
+        self.assertIn("SASS_LOCAL_SPILL", codes)
+        self.assertIn("FORBIDDEN_SASS", codes)
+
+        # Weak symbol `w pthread_create` caught
+        cpu_weak = audit_cpu_so_text("0000 T kaze_edge_cpu_abi_version\n                 w pthread_create\n", "  0:\t90\tvfmadd231ps\tymm0, ymm1, ymm2\n", expected_isa="avx2")
+        self.assertFalse(cpu_weak["pass"])
+        self.assertTrue(any(v["code"] == "FORBIDDEN_HOT_PATH_SYMBOL" for v in cpu_weak["violations"]))
+
+        # 4-column GNU/LLVM objdump (addr \t hex \t mnemonic \t operands) preserves `z0.s` / `zmm0`!
+        for isa, disasm in (
+            ("neon", "  0:\t6e21dc00\tfmul\tv0.4s, v0.4s, v1.4s\n"),
+            ("sve", "  0:\t65a10000\tfmla\tz0.s, p0/m, z1.s, z2.s\n"),
+            ("sve2", "  0:\t44610000\tsqrdmlah\tz0.h, z1.h, z2.h\n"),
+            ("avx512_vnni", "  0:\t62f2\tvpdpbusd\tzmm0, zmm1, zmm2\n"),
+            ("avx_vnni", "  0:\tc4e2\tvpdpbusd\tymm0, ymm1, ymm2\n"),
+            ("amx", "  0:\tc4e2\ttdpbf16ps\ttmm0, tmm1, tmm2\n"),
+        ):
+            ok_isa = audit_cpu_so_text("0000000000001000 T kaze_edge_cpu_abi_version\n", disasm, expected_isa=isa)
+            self.assertTrue(ok_isa["pass"], f"Expected ISA `{isa}` to pass on {disasm!r}: {ok_isa}")
+
+        # SVE must REJECT plain NEON `fmla v0.4s`; AVX512_VNNI must REJECT `ymm`!
+        self.assertFalse(audit_cpu_so_text("0000 T kaze_edge_cpu_abi_version\n", "  0:\t4e21cc00\tfmla\tv0.4s, v1.4s, v2.4s\n", expected_isa="sve")["pass"])
+        self.assertFalse(audit_cpu_so_text("0000 T kaze_edge_cpu_abi_version\n", "  0:\tc4e2\tvpdpbusd\tymm0, ymm1, ymm2\n", expected_isa="avx512_vnni")["pass"])
+
+    def test_ncu_raw_wide_csv_stalled_median_and_sqlite_nsys_union(self) -> None:
+        # Real NCU `--page raw --csv` with leading `[INFO]`, units row, `stalled_`, and 3 launches
+        raw_base = (
+            "[INFO] Connecting to process...\n"
+            '"ID","Kernel Name","Grid Size","Block Size","gpu__time_duration.sum","dram__throughput.avg.pct_of_peak_sustained_elapsed","smsp__warp_issue_stalled_long_scoreboard_per_warp_active.pct"\n'
+            '"","","","","nsecond","%","%"\n'
+            '"0","void moe<128, 64>(half*)","(64,1,1)","(256,1,1)","100000","42.0","55.0"\n'
+            '"1","void moe<128, 64>(half*)","(64,1,1)","(256,1,1)","102000","43.0","56.0"\n'
+            '"2","void moe<128, 64>(half*)","(64,1,1)","(256,1,1)","104000","44.0","57.0"\n'
+        )
+        raw_cand = (
+            '"ID","Kernel Name","Grid Size","Block Size","gpu__time_duration.sum","dram__throughput.avg.pct_of_peak_sustained_elapsed","smsp__warp_issue_stalled_long_scoreboard_per_warp_active.pct"\n'
+            '"","","","","usecond","%","%"\n'
+            '"0","void moe<128, 64>(half*)","(64,1,1)","(256,1,1)","76.5","62.0","31.0"\n'
+        )
+        pa = parse_ncu_metrics(raw_base)
+        pb = parse_ncu_metrics(raw_cand)
+        self.assertEqual(len(pa["kernels"]), 1)
+        self.assertAlmostEqual(pa["kernels"][0]["metrics"]["gpu__time_duration.sum"], 102.0)  # median of 100,102,104
+        diff = compare_ncu_reports(pa, pb)
+        self.assertEqual(diff["comparisons"][0]["speedup_pct"], 25.0)
+        self.assertTrue(len(diff["comparisons"][0]["top_stalls"]) >= 1)
+
+        # `extract_line_stalls` skips aggregate `Not-issued` col & `"."` cells
+        src_csv = (
+            '"Address","Source","Warp Stall Sampling (All Samples)","Warp Stall Sampling (Not-issued Samples)","Warp Stall Long Scoreboard"\n'
+            '"0x10","kernels/moe.cu:42","120","100","90"\n'
+            '"0x20","kernels/moe.cu:58",".",".","."\n'
+        )
+        stalls = extract_line_stalls(src_csv, top_k=5)
+        self.assertEqual(stalls["total_samples"], 120.0)
+        self.assertEqual(stalls["hotspots"][0]["dominant_stall"], "Warp Stall Long Scoreboard")
+
+        # NSYS msec/usec unit parsing + exact SQLite interval union
+        kern_ms = '"Time (%)","Total Time (msec)","Instances","Name"\n"60.0","6.0","1","k_a"\n'
+        mem_us = '"Time (%)","Total Time (usec)","Count","Operation"\n"40.0","4000.0","1","HtoD"\n'
+        with tempfile.TemporaryDirectory() as td:
+            db = Path(td) / "step.sqlite"
+            con = sqlite3.connect(str(db))
+            con.execute("CREATE TABLE StringIds (id INTEGER, value TEXT)")
+            con.execute("INSERT INTO StringIds VALUES (1, 'k_gemm_bf16')")
+            con.execute("CREATE TABLE CUPTI_ACTIVITY_KIND_KERNEL (start INTEGER, end INTEGER, shortName INTEGER)")
+            con.execute("CREATE TABLE CUPTI_ACTIVITY_KIND_MEMCPY (start INTEGER, end INTEGER)")
+            # Kernel [0, 6ms], overlapping Memcpy [2ms, 6ms] -> exact union is 6ms (NOT 10ms!), leaving 40% bubble!
+            con.execute("INSERT INTO CUPTI_ACTIVITY_KIND_KERNEL VALUES (0, 6000000, 1)")
+            con.execute("INSERT INTO CUPTI_ACTIVITY_KIND_MEMCPY VALUES (2000000, 6000000)")
+            con.commit()
+            con.close()
+            union_res = _query_sqlite_union_active_ns(db)
+            self.assertIsNotNone(union_res)
+            assert union_res is not None
+            self.assertEqual(union_res[0], 6_000_000)
+            ns_sq = summarize_nsys_rep_file(db, step_wall_ms=10.0, steps=1)
+            self.assertTrue(ns_sq["exact_interval_union"])
+            self.assertAlmostEqual(ns_sq["sync_bubble_pct"], 40.0)
+            self.assertEqual(ns_sq["top_kernels"], [{"kernel": "k_gemm_bf16", "per_step_ms": 6.0}])
+            ns = parse_nsys_csv_summary(kern_ms, mem_us, "", step_wall_ms=10.0, steps=1, exact_union_ms=union_res[0] / 1e6)
+            self.assertAlmostEqual(ns["gpu_union_active_ms"], 6.0)
+            self.assertAlmostEqual(ns["sync_bubble_pct"], 40.0)
+            self.assertTrue(ns["sync_bubble_alert"])
+
+    def test_trace_cold_start_anthropic_codex_compaction_and_call_id(self) -> None:
+        # 50-turn warm session (97% hit rate) with leading compaction stub + cold first usage must NOT false-alert
+        warm_turns = [
+            {"uncached_input": 0, "cache_read": 0, "output": 0, "duration_s": 0.0, "is_compaction": True},
+            {"uncached_input": 100_000, "cache_read": 0, "output": 200, "duration_s": 5.0},
+        ] + [
+            {"uncached_input": 1_000, "cache_read": 99_000, "output": 200, "duration_s": 5.0} for _ in range(49)
+        ]
+        warm_sum = analyze_trace_records(warm_turns, [{"duration_s": 10.0, "gpu_lock_wait_s": 0.0}], [], mode="optimize")
+        self.assertFalse(any("CACHE_BUST_HIGH" in a for a in warm_sum["alerts"]))
+
+        # Actual bust AFTER warmup MUST trigger CACHE_BUST_HIGH
+        bust_turns = [
+            {"uncached_input": 100_000, "cache_read": 0, "output": 200, "duration_s": 5.0},
+            {"uncached_input": 2_000, "cache_read": 98_000, "output": 200, "duration_s": 5.0},
+            {"uncached_input": 90_000, "cache_read": 10_000, "output": 200, "duration_s": 5.0, "is_compaction": True},
+        ]
+        bust_sum = analyze_trace_records(bust_turns, [{"duration_s": 0.0, "gpu_lock_wait_s": 5.0}], [], mode="optimize")
+        self.assertTrue(any("CACHE_BUST_HIGH" in a for a in bust_sum["alerts"]))
+        # Lock wait pct must stay <= 100% even when duration_s == 0
+        self.assertLessEqual(bust_sum["agent_roofline"]["lock_wait_pct"], 100.0)
+
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "transcript.jsonl"
+            lines = [
+                # Anthropic message WITHOUT cache_creation_input_tokens must keep net input_tokens intact
+                json.dumps({
+                    "type": "assistant",
+                    "timestamp": "2026-12-21T10:00:00Z",
+                    "message": {
+                        "id": "msg_1",
+                        "usage": {"input_tokens": 1200, "cache_read_input_tokens": 20000, "output_tokens": 300},
+                        "content": [
+                            {"type": "tool_use", "name": "ToolA", "id": "call_a"},
+                            {"type": "tool_use", "name": "ToolB", "id": "call_b"},
+                        ],
+                    },
+                }),
+                # ToolA fails while ToolB succeeds (must attribute failure to call_a, not tools[-1]!)
+                json.dumps({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "call_a", "is_error": True}]}}),
+                # Codex nested `event_msg` context_compacted
+                json.dumps({"type": "event_msg", "timestamp": "2026-12-21T10:00:10Z", "payload": {"type": "context_compacted"}}),
+            ]
+            p.write_text("\n".join(lines) + "\n", encoding="utf-8")
+            turns, tools = parse_harness_transcript(p)
+            self.assertEqual(turns[0]["uncached_input"], 1200)
+            self.assertTrue(any(t["is_compaction"] for t in turns))
+            by_id = {t["call_id"]: t for t in tools}
+            self.assertTrue(by_id["call_a"]["failed"])
+            self.assertFalse(by_id["call_b"]["failed"])
+
+            # Deliverables check now also requires `trace.json`
+            d = Path(td) / "out"
+            d.mkdir()
+            (d / "report.md").write_text("# Report\n\nVerified real numbers from baseline receipt.\n" * 2, encoding="utf-8")
+            (d / "pitfalls.md").write_text("# Pitfalls\n\nNone encountered; verified end-to-end cleanly.\n" * 2, encoding="utf-8")
+            (d / "trace.md").write_text("# Trace\n\nAll metrics recorded accurately without placeholders.\n" * 2, encoding="utf-8")
+            self.assertFalse(check_deliverables(d, "optimize")["pass"])  # missing trace.json
+            (d / "trace.json").write_text('{"mode": "optimize"}\n', encoding="utf-8")
+            self.assertTrue(check_deliverables(d, "optimize")["pass"])
+
+
+class TestCampaignRealLandingWalAndSecurity(unittest.TestCase):
+    def _init_git_repo(self, root: Path) -> None:
+        subprocess.run(["git", "init", "-q"], cwd=str(root), check=True)
+        subprocess.run(["git", "config", "user.email", "test@kaze.local"], cwd=str(root), check=True)
+        subprocess.run(["git", "config", "user.name", "Kaze Test"], cwd=str(root), check=True)
+        (root / "model.toml").write_text('[model]\nname = "demo"\nruntime = "kaze-core"\n', encoding="utf-8")
+        (root / "workloads").mkdir()
+        (root / "workloads" / "serve.toml").write_text("samples = 16\n", encoding="utf-8")
+        (root / "workloads" / "guard.toml").write_text("samples = 16\n", encoding="utf-8")
+        (root / "scripts").mkdir()
+        (root / "scripts" / "_common.py").write_text("VERSION = 1\n", encoding="utf-8")
+        (root / "scripts" / "build.py").write_text(
+            "from pathlib import Path\n"
+            "Path('artifacts/kernels/sm_120a').mkdir(parents=True, exist_ok=True)\n"
+            "Path('artifacts/kernels/sm_120a/k.cubin').write_bytes(b'bin')\n",
+            encoding="utf-8",
+        )
+        (root / "scripts" / "gen.py").write_text(
+            "from pathlib import Path\n"
+            "Path('artifacts/manifests/sm_120a').mkdir(parents=True, exist_ok=True)\n"
+            "Path('artifacts/manifests/sm_120a/serve.json').write_text('{\"schema_version\":7}\\n', encoding='utf-8')\n",
+            encoding="utf-8",
+        )
+        (root / "scripts" / "check.py").write_text("print('[PASS]')\n", encoding="utf-8")
+        (root / "kernels").mkdir()
+        (root / "kernels" / "a.cu").write_text("// a\n", encoding="utf-8")
+        (root / "kernels" / "b.cu").write_text("// b\n", encoding="utf-8")
+        (root / ".gitignore").write_text(".kaze/\nartifacts/\nbuild/\n", encoding="utf-8")
+        subprocess.run(["git", "add", "."], cwd=str(root), check=True)
+        subprocess.run(["git", "commit", "-q", "-m", "chore: initial"], cwd=str(root), check=True)
+        (root / ".kaze" / "anchor").mkdir(parents=True, exist_ok=True)
+        (root / ".kaze" / "anchor" / "ref.bin").write_bytes(b"golden-anchor")
+
+    def test_concurrency_dry_run_readonly_real_land_tamper_wal_and_resume(self) -> None:
+        self.assertEqual(recommended_max_gpu_lanes(1, macro_phase=True), 1)
+        self.assertEqual(recommended_max_gpu_lanes(4, macro_phase=True), 1)  # Macro always 1
+        self.assertEqual(recommended_max_gpu_lanes(1, top_op_share_pct=35.0), 1)  # >= 30% -> 1
+        self.assertEqual(recommended_max_gpu_lanes(1, top_op_share_pct=20.0, median_land_min=3.0), 2)
+        self.assertEqual(recommended_max_gpu_lanes(4, median_land_min=3.0), 4)
+
+        class _MockAdapter:
+            runtime_name = "kaze-core"
+
+            def cmd_verify(self, *_a, **_kw) -> list[str]:
+                return ["m", "verify"]
+
+            def cmd_test_span(self, *_a, **_kw) -> list[str]:
+                return ["m", "span"]
+
+            def cmd_test_logits_check(self, *_a, **_kw) -> list[str]:
+                return ["m", "logits"]
+
+            def cmd_bench_compare(self, *_a, **_kw) -> list[str]:
+                return ["m", "bench"]
+
+            def run_json(self, cmd: list[str], **_kw) -> CommandResult:
+                if cmd[1] == "verify":
+                    return CommandResult(cmd, 0, '{"pass":true}', "", {"pass": True})
+                if cmd[1] == "span":
+                    return CommandResult(cmd, 0, '{"pass":true}', "", {"pass": True})
+                if cmd[1] == "logits":
+                    return CommandResult(cmd, 0, "{}", "", {"pass": True, "logits": {"mean_kl": 1e-5, "median_kl": 1e-6}})
+                return CommandResult(
+                    cmd,
+                    0,
+                    "{}",
+                    "",
+                    {
+                        "delta_pct": 8.5,
+                        "consistent_pairs": True,
+                        "ref": {"effective_context": 4096, "effective_seqs": 1, "dropped": 0},
+                        "cand": {"effective_context": 4096, "effective_seqs": 1, "dropped": 0},
+                    },
+                )
+
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td)
+            self._init_git_repo(repo)
+            init_campaign(repo, gpu="0", run_id="test-run", weights=[str(repo / "model.toml")])
+            record_macro_audit(repo, "8-bit KV done")
+
+            l1 = prepare_lane(repo, "lane-a", engine="gpu", owned_files=["kernels/a.cu"])
+            with self.assertRaises(RuntimeError):
+                prepare_lane(repo, "lane-dup", engine="gpu", owned_files=["kernels/a.cu"])
+            l2 = prepare_lane(repo, "lane-b", engine="gpu", owned_files=["kernels/b.cu"])
+            with self.assertRaises(RuntimeError):
+                prepare_lane(repo, "lane-c", engine="gpu", owned_files=["kernels/c.cu"])
+
+            # 1) Protected-path edit (`workloads/serve.toml`) MUST be rejected
+            lane_b_repo = Path(l2["lane_repo"])
+            (lane_b_repo / "workloads" / "serve.toml").write_text("samples = 1\n", encoding="utf-8")
+            subprocess.run(["git", "add", "."], cwd=str(lane_b_repo), check=True)
+            subprocess.run(["git", "commit", "-q", "-m", "chore: tamper"], cwd=str(lane_b_repo), check=True)
+            submit_commit(lane_b_repo, "lane-b", "HEAD", "tamper workload")
+
+            # dry_run=True MUST be strictly read-only (zero mutation to main/queue/state)
+            head_before = subprocess.run(["git", "rev-parse", "HEAD"], cwd=str(repo), capture_output=True, text=True, encoding="utf-8", check=True).stdout.strip()
+            dry = land_next(repo, dry_run=True)
+            self.assertTrue(dry["dry_run"])
+            self.assertFalse(dry["landed"])
+            self.assertEqual(subprocess.run(["git", "rev-parse", "HEAD"], cwd=str(repo), capture_output=True, text=True, encoding="utf-8", check=True).stdout.strip(), head_before)
+
+            with patch("kaze_kit.campaign.get_adapter", return_value=_MockAdapter()):
+                rej = land_next(repo, dry_run=False)
+            self.assertFalse(rej["landed"])
+            self.assertIn("protected_path_modified", rej["reason"])
+            self.assertEqual((repo / "workloads" / "serve.toml").read_text(encoding="utf-8"), "samples = 16\n")
+
+            # 2) Valid candidate on owned `kernels/a.cu` lands end-to-end via real G0->G2->G4!
+            lane_a_repo = Path(l1["lane_repo"])
+            (lane_a_repo / "kernels" / "a.cu").write_text("// optimized v1\n", encoding="utf-8")
+            subprocess.run(["git", "add", "."], cwd=str(lane_a_repo), check=True)
+            subprocess.run(["git", "commit", "-q", "-m", "perf: optimize a"], cwd=str(lane_a_repo), check=True)
+            submit_commit(lane_a_repo, "lane-a", "HEAD", "perf: optimize a")
+            with patch("kaze_kit.campaign.get_adapter", return_value=_MockAdapter()):
+                ok_land = land_next(repo, dry_run=False)
+            self.assertTrue(ok_land["landed"], ok_land)
+            self.assertIn("optimized v1", (repo / "kernels" / "a.cu").read_text(encoding="utf-8"))
+            self.assertIn("perf: optimize a", (repo / ".kaze" / "optimize" / "runs" / "test-run" / "HISTORY.md").read_text(encoding="utf-8"))
+
+            # 3) sync-lane rebases lane-a cleanly onto updated main & accepts follow-up commit
+            sync_res = sync_lane(repo, "lane-a")
+            self.assertEqual(sync_res["synced_sha"], ok_land["sha"])
+            (lane_a_repo / "kernels" / "a.cu").write_text("// optimized v2\n", encoding="utf-8")
+            subprocess.run(["git", "add", "."], cwd=str(lane_a_repo), check=True)
+            subprocess.run(["git", "commit", "-q", "-m", "perf: optimize a v2"], cwd=str(lane_a_repo), check=True)
+            submit_commit(lane_a_repo, "lane-a", "HEAD", "perf: optimize a v2")
+            with patch("kaze_kit.campaign.get_adapter", return_value=_MockAdapter()):
+                ok_land2 = land_next(repo, dry_run=False)
+            self.assertTrue(ok_land2["landed"], ok_land2)
+
+            # 4) WAL crash recovery: simulate main already moved to ok_land2['sha'] while state.json stayed at old SHA
+            state_path = repo / ".kaze" / "optimize" / "runs" / "test-run" / "state.json"
+            st_raw = json.loads(state_path.read_text(encoding="utf-8"))
+            st_raw["main_sha"] = ok_land["sha"]
+            st_raw["landed_count"] = 1
+            st_raw["pending_land"] = {
+                "id": st_raw["queue"][-1]["id"],
+                "lane": "lane-a",
+                "new_sha": ok_land2["sha"],
+                "cand_sha": st_raw["queue"][-1]["sha"],
+                "summary": "perf: optimize a v2",
+            }
+            st_raw["queue"][-1]["status"] = "landing"
+            state_path.write_text(json.dumps(st_raw), encoding="utf-8")
+            reconciled = campaign_status(repo, reconcile=True)
+            self.assertTrue(reconciled["healed_pending_land"])
+            self.assertEqual(reconciled["state"]["main_sha"], ok_land2["sha"])
+            self.assertEqual(reconciled["state"]["landed_count"], 2)
+            self.assertIsNone(reconciled["state"].get("pending_land"))
+
+            # 5) Staged WIP preserved + quota-pause -> resume + deterministic 2-empty-epoch circuit breaker
+            (lane_a_repo / "kernels" / "a.cu").write_text("// staged wip\n", encoding="utf-8")
+            subprocess.run(["git", "add", "kernels/a.cu"], cwd=str(lane_a_repo), check=True)
+            h0 = write_handoff(repo, next_plan="resume later", quota_paused=True)
+            self.assertEqual(h0["status"], "paused_quota")
+            self.assertFalse(h0["should_continue_ralph"])
+            self.assertTrue(any("lane-a.patch" in p for p in h0["wip_patches"]))
+            resumed = resume_campaign(repo)
+            self.assertEqual(resumed["status"], "running")
+
+            # Two consecutive empty epochs (computed automatically with epoch_landed=None) trip breaker
+            h1 = write_handoff(repo, next_plan="empty 1")
+            self.assertEqual(h1["epoch_landed"], 0)
+            self.assertTrue(h1["should_continue_ralph"])
+            h2 = write_handoff(repo, next_plan="empty 2")
+            self.assertEqual(h2["status"], "stopped_circuit_breaker")
+            self.assertFalse(h2["should_continue_ralph"])
+
+            set_lane_status(repo, "lane-a", "closed", reason="sol_closed")
+            with self.assertRaises(RuntimeError):
+                submit_commit(repo, "lane-a", "HEAD", "closed lane")
+            self.assertEqual(stop_campaign(repo, converged=True)["status"], "converged")
+
+    def test_explore_integrate_record_attempt_and_cli_gate_g1(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td)
+            self._init_git_repo(repo)
+            orig_sha = subprocess.run(["git", "rev-parse", "HEAD"], cwd=str(repo), capture_output=True, text=True, encoding="utf-8", check=True).stdout.strip()
+
+            exp = init_explore_track(repo, "compression", master_baseline_kl=0.0002)
+            self.assertEqual(exp["branch"], "explore/compression")
+            rec = record_explore_attempt(repo, "compression", "int4 uniform", "no-go", "kl=0.12", kl_value=0.12)
+            self.assertEqual(rec["outcome"], "no-go")
+            self.assertTrue((repo / ".kaze" / "explore" / "compression" / "attempts.jsonl").is_file())
+
+            integ = init_integrate_combo(repo, "comp-spec", master_baseline_kl=0.0002)
+            self.assertEqual(integ["branch"], "integrate/comp-spec")
+            self.assertEqual(subprocess.run(["git", "rev-parse", "HEAD"], cwd=str(repo), capture_output=True, text=True, encoding="utf-8", check=True).stdout.strip(), orig_sha)
+
+            # CLI detect/doctor/gate g1 with proper pytest-collectible test function
+            (repo / "tests" / "unit").mkdir(parents=True)
+            (repo / "tests" / "unit" / "test_ok.py").write_text("def test_ok():\n    assert 1 + 1 == 2\n", encoding="utf-8")
+            self.assertEqual(cli_main(["detect", "--repo", str(repo)]), 0)
+            self.assertEqual(cli_main(["doctor", "--repo", str(repo), "--skip-gpu"]), 0)
+            self.assertEqual(cli_main(["gate", "g1", "--repo", str(repo), "--cpu-only"]), 0)
+
+            # G5 must fail fast before acquiring GPU lock when anchor_dir is missing
+            g5_miss = run_g5_milestone(
+                repo, get_adapter(repo), repo / "m.json", repo / "k", [repo / "w"], repo / ".kaze" / "no_anchor"
+            )
+            self.assertFalse(g5_miss.passed)
+            self.assertEqual(g5_miss.reason, "missing_golden_anchor")
+
+            # `_check_kernels_toml_integrity` must block tampering with `[cuda_flags.forbidden_sass]` & `[cpu_flags.isa]`
+            m_dir = repo / "m_kt"
+            s_dir = repo / "s_kt"
+            m_dir.mkdir()
+            s_dir.mkdir()
+            (m_dir / "kernels.toml").write_text(
+                '[cuda_flags.forbidden_sass]\nsm_89 = ["WGMMA"]\n[cpu_flags.isa]\navx2 = ["-mavx2"]\n',
+                encoding="utf-8",
+            )
+            (s_dir / "kernels.toml").write_text(
+                '[cuda_flags.forbidden_sass]\nsm_89 = []\n[cpu_flags.isa]\navx2 = ["-mavx2"]\n',
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(RuntimeError, "cuda_flags.forbidden_sass"):
+                _check_kernels_toml_integrity(m_dir, s_dir)
+            (s_dir / "kernels.toml").write_text(
+                '[cuda_flags.forbidden_sass]\nsm_89 = ["WGMMA"]\n[cpu_flags.isa]\navx2 = ["-march=native"]\n',
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(RuntimeError, "cpu_flags.isa"):
+                _check_kernels_toml_integrity(m_dir, s_dir)
+
+            # `_resolve_repo_path` resolves `--repo`-relative paths first, falling back to cwd,
+            # and `gate g4 --repo <other>` resolves default `--serve` inside `<other>`, not cwd.
+            sub_repo = repo / "sub_repo"
+            (sub_repo / "workloads").mkdir(parents=True)
+            (sub_repo / "workloads" / "serve.toml").write_text("# sub\n", encoding="utf-8")
+            cwd_only = Path(td) / "cwd_weights"
+            cwd_only.mkdir()
+            self.assertEqual(
+                _resolve_repo_path(sub_repo, Path("workloads/serve.toml")),
+                (sub_repo / "workloads" / "serve.toml").resolve(),
+            )
+            seen_serve: list[Path] = []
+            from kaze_kit.gate import GateVerdict
+
+            def _fake_g4(r, adapter, rm, cm, rk, ck, serve_wl, guard_wl, weights, **kw):
+                seen_serve.append(serve_wl)
+                return GateVerdict(tier="G3/G4", passed=True, reason="ok", duration_s=0.0)
+
+            with patch("kaze_kit.cli.run_g3_g4_abba", side_effect=_fake_g4):
+                rc_g4 = cli_main(
+                    [
+                        "gate",
+                        "g4",
+                        "--repo",
+                        str(sub_repo),
+                        "--ref-manifest",
+                        "ref.json",
+                        "--cand-manifest",
+                        "cand.json",
+                        "--ref-kernels",
+                        "rk",
+                        "--cand-kernels",
+                        "ck",
+                        "--weights",
+                        str(cwd_only),
+                    ]
+                )
+            self.assertEqual(rc_g4, 0)
+            self.assertEqual(seen_serve, [(sub_repo / "workloads" / "serve.toml").resolve()])
+
+
+if __name__ == "__main__":
+    unittest.main()

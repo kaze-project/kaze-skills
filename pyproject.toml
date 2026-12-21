@@ -1,0 +1,21 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "kaze-skills"
+version = "0.1.0"
+description = "Unified agent skills and zero-dependency engineering harness (kaze-kit) for the Kaze inference ecosystem"
+readme = "README.md"
+requires-python = ">=3.11"
+license = {text = "Apache-2.0"}
+dependencies = []
+
+[project.scripts]
+kaze-kit = "kaze_kit.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["kaze_kit*"]
+
+[tool.setuptools.package-data]
+kaze_kit = ["microbench/*.cu"]

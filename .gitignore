@@ -1,0 +1,28 @@
+# Python bytecode & test caches
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# Packaging & build output
+*.egg-info/
+build/
+dist/
+
+# CUDA & compiled microbenchmark binaries
+*.cubin
+*.ptx
+*.so
+bw_bench
+gemm_bench
+microarch_bench
+
+# Profiler captures & traces
+*.ncu-rep
+*.nsys-rep
+*.sqlite
+
+# Local virtualenvs, editors & OS metadata
+.venv/
+.DS_Store
+*.swp
+*~

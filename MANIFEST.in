@@ -1,0 +1,5 @@
+include LICENSE README.md AGENTS.md CLAUDE.md install.sh .gitattributes
+recursive-include skills *
+recursive-include docs *
+recursive-include kaze_kit/microbench *.cu
+recursive-include tests *.py

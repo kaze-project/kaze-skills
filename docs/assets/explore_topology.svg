@@ -1,0 +1,274 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 644" width="1200" height="644" role="img" aria-label="Figure 3: Algorithmic Exploration and Coupled Multi-Track Integration">
+  <defs>
+    <marker id="arrDark" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 0 1.2 L 9.5 5 L 0 8.8 z" fill="#334155"/>
+    </marker>
+    <marker id="arrBlue" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 0 1.2 L 9.5 5 L 0 8.8 z" fill="#1D4ED8"/>
+    </marker>
+    <marker id="arrSage" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 0 1.2 L 9.5 5 L 0 8.8 z" fill="#047857"/>
+    </marker>
+    <marker id="arrAmb" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 0 1.2 L 9.5 5 L 0 8.8 z" fill="#B45309"/>
+    </marker>
+    <marker id="arrPlum" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 0 1.2 L 9.5 5 L 0 8.8 z" fill="#6D28D9"/>
+    </marker>
+    <marker id="arrRose" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 0 1.2 L 9.5 5 L 0 8.8 z" fill="#BE123C"/>
+    </marker>
+    <style>
+      .paper-title { font: 700 18px Inter, 'Helvetica Neue', Arial, sans-serif; fill: #0F172A; letter-spacing: -0.2px; }
+      .panel-lbl { font: 700 13.5px Inter, 'Helvetica Neue', Arial, sans-serif; fill: #0F172A; }
+      .sec-sub { font: 400 11.2px Inter, 'Helvetica Neue', Arial, sans-serif; fill: #475569; }
+      .eq-main { font: italic 700 14.5px Georgia, 'Times New Roman', serif; fill: #0F172A; }
+      .eq-rom { font: 600 14.5px Georgia, 'Times New Roman', serif; fill: #0F172A; }
+      .eq-sub { font: italic 600 9.8px Georgia, 'Times New Roman', serif; }
+      .mono { font: 700 10.6px 'JetBrains Mono', Consolas, ui-monospace, monospace; }
+      .mono-sm { font: 600 9.6px 'JetBrains Mono', Consolas, ui-monospace, monospace; }
+      .body { font: 400 10.5px Inter, 'Helvetica Neue', Arial, sans-serif; fill: #334155; }
+      .tick { font: 400 9.5px Inter, 'Helvetica Neue', Arial, sans-serif; fill: #64748B; }
+      .pill { font: 700 9.2px Inter, 'Helvetica Neue', Arial, sans-serif; letter-spacing: 0.25px; }
+      .cap-b { font: 700 11.5px Inter, 'Helvetica Neue', Arial, sans-serif; fill: #0F172A; }
+      .cap { font: 400 11.5px Inter, 'Helvetica Neue', Arial, sans-serif; fill: #475569; }
+    </style>
+  </defs>
+
+  <!-- Canvas -->
+  <rect x="0" y="0" width="1200" height="644" fill="#FFFFFF"/>
+  <rect x="1" y="1" width="1198" height="642" rx="8" fill="#FFFFFF" stroke="#E2E8F0" stroke-width="1"/>
+
+  <!-- Header -->
+  <text x="28" y="34" class="paper-title">Algorithmic Exploration &amp; Coupled Multi-Track Integration</text>
+  <text x="1172" y="34" text-anchor="end" class="sec-sub">4 orthogonal physical levers · Preserved parallel explore/* branches · 4-way coupling ablation</text>
+  <line x1="28" y1="46" x2="1172" y2="46" stroke="#E2E8F0" stroke-width="1"/>
+
+  <!-- ====================================================================== -->
+  <!-- PANEL (a): Governing Equation & Complete 4-Lever Orthogonal Basis      -->
+  <!-- ====================================================================== -->
+  <rect x="28" y="60" width="1144" height="146" rx="8" fill="#F8FAFC" stroke="#E2E8F0" stroke-width="1"/>
+  <text x="46" y="83" class="panel-lbl">(a) Governing Throughput Equation — Complete 4-Lever Basis</text>
+  <text x="1154" y="83" text-anchor="end" class="sec-sub">Once B<tspan dy="2.5" font-size="8.5">mem</tspan><tspan dy="-2.5"> and F</tspan><tspan dy="2.5" font-size="8.5">comp</tspan><tspan dy="-2.5"> saturate, only 4 orthogonal levers can move the Roofline</tspan></text>
+
+  <!-- Typeset Fraction Box (h=100 for generous vertical clearance!) -->
+  <rect x="46" y="94" width="1108" height="100" rx="6" fill="#FFFFFF" stroke="#E2E8F0" stroke-width="1"/>
+
+  <!-- TPS = -->
+  <text x="72" y="142" class="eq-rom">TPS  =</text>
+
+  <!-- Numerator: B · AL -->
+  <rect x="524" y="102" width="88" height="24" rx="4" fill="#ECFDF5" stroke="#047857" stroke-width="1"/>
+  <text x="568" y="119" text-anchor="middle" class="eq-main" fill="#065F46">B · AL</text>
+  <line x1="612" y1="114" x2="640" y2="114" stroke="#047857" stroke-width="1.2"/>
+  <rect x="642" y="103" width="168" height="22" rx="11" fill="#ECFDF5" stroke="#A7F3D0" stroke-width="1"/>
+  <text x="726" y="117" text-anchor="middle" class="pill" fill="#065F46">② SPECULATION (AL ↑)</text>
+
+  <!-- Real Horizontal Fraction Bar -->
+  <line x1="138" y1="134" x2="1126" y2="134" stroke="#0F172A" stroke-width="1.5"/>
+
+  <!-- Denominator: max(  Term 1 ,  Term 2 ,  Term 3  ) -->
+  <text x="144" y="159" class="eq-rom">max</text>
+  <text x="182" y="162" font-family="Georgia, serif" font-size="22" fill="#0F172A">(</text>
+
+  <!-- Term 1: wide 340px box so formula has clean 14px padding on both sides! -->
+  <rect x="198" y="141" width="340" height="28" rx="4" fill="#EFF6FF" stroke="#1D4ED8" stroke-width="1"/>
+  <text x="368" y="159" text-anchor="middle" class="eq-main" fill="#1E3A8A">
+    (Bytes<tspan class="eq-sub" dy="3" fill="#1D4ED8">w</tspan><tspan dy="-3"> + Bytes</tspan><tspan class="eq-sub" dy="3" fill="#1D4ED8">KV</tspan><tspan dy="-3"> + Bytes</tspan><tspan class="eq-sub" dy="3" fill="#1D4ED8">state</tspan><tspan dy="-3">) / B</tspan><tspan class="eq-sub" dy="3" fill="#1D4ED8">mem</tspan>
+  </text>
+
+  <text x="546" y="160" class="eq-rom">,</text>
+
+  <!-- Term 2: 244px box -->
+  <rect x="560" y="141" width="244" height="28" rx="4" fill="#FFFBEB" stroke="#B45309" stroke-width="1"/>
+  <text x="682" y="159" text-anchor="middle" class="eq-main" fill="#78350F">
+    Active FLOPs / F<tspan class="eq-sub" dy="3" fill="#B45309">comp</tspan>
+  </text>
+
+  <text x="812" y="160" class="eq-rom">,</text>
+
+  <!-- Term 3: 274px box -->
+  <rect x="826" y="141" width="274" height="28" rx="4" fill="#F5F3FF" stroke="#6D28D9" stroke-width="1"/>
+  <text x="963" y="159" text-anchor="middle" class="eq-main" fill="#4C1D95">
+    T<tspan class="eq-sub" dy="3" fill="#6D28D9">comm</tspan><tspan dy="-3"> + T</tspan><tspan class="eq-sub" dy="3" fill="#6D28D9">sync</tspan><tspan dy="-3"> − T</tspan><tspan class="eq-sub" dy="3" fill="#6D28D9">overlap</tspan>
+  </text>
+
+  <text x="1108" y="162" font-family="Georgia, serif" font-size="22" fill="#0F172A">)</text>
+
+  <!-- Bottom Term Legend Tags with generous 15px breathing room -->
+  <text x="368" y="185" text-anchor="middle" class="pill" fill="#1D4ED8">① COMPRESSION (BITS ↓)</text>
+  <text x="682" y="185" text-anchor="middle" class="pill" fill="#B45309">③ SPARSITY (ACTIVE ↓)</text>
+  <text x="963" y="185" text-anchor="middle" class="pill" fill="#6D28D9">④ TOPOLOGY (OVERLAP ↑)</text>
+
+  <!-- ====================================================================== -->
+  <!-- PANEL (b): Git Branch DAG, Dependency-Ordered Replay & 4-Way Ablation  -->
+  <!-- ====================================================================== -->
+  <rect x="28" y="220" width="1144" height="360" rx="8" fill="#F8FAFC" stroke="#E2E8F0" stroke-width="1"/>
+  <text x="46" y="244" class="panel-lbl">(b) Parallel Track Git DAG, Dependency-Ordered Integration &amp; 4-Way Coupling Ablation</text>
+
+  <!-- Stage Zone Headers -->
+  <rect x="46" y="256" width="136" height="22" rx="4" fill="#E2E8F0"/>
+  <text x="114" y="271" text-anchor="middle" class="pill" fill="#334155">FROZEN BASELINE</text>
+
+  <rect x="196" y="256" width="448" height="22" rx="4" fill="#E2E8F0"/>
+  <text x="420" y="271" text-anchor="middle" class="pill" fill="#334155">STAGE 1 · PARALLEL TRACKS (ALL BRANCHES PRESERVED)</text>
+
+  <rect x="660" y="256" width="356" height="22" rx="4" fill="#FFE4E6"/>
+  <text x="838" y="271" text-anchor="middle" class="pill" fill="#881337">STAGE 2 · COUPLED INTEGRATION (integrate/&lt;combo&gt;)</text>
+
+  <rect x="1030" y="256" width="124" height="22" rx="4" fill="#D1FAE5"/>
+  <text x="1092" y="271" text-anchor="middle" class="pill" fill="#065F46">HUMAN PR</text>
+
+  <!-- Main Branch Spine (M0 -> M1 along top y=308) -->
+  <line x1="158" y1="308" x2="1080" y2="308" stroke="#94A3B8" stroke-width="2" stroke-dasharray="6 4"/>
+  <text x="610" y="300" text-anchor="middle" class="tick" fill="#64748B">main branch — completely untouched throughout Stage 1 &amp; Stage 2</text>
+
+  <!-- M0 Node (shifted right to x=158 so fork curves NEVER cross the left anchor box!) -->
+  <circle cx="158" cy="308" r="9" fill="#0F172A" stroke="#FFFFFF" stroke-width="2.5"/>
+  <text x="158" y="292" text-anchor="middle" class="mono" fill="#0F172A">main @ M₀</text>
+
+  <!-- Immutable Anchor Box tucked cleanly to the LEFT of M0 fork trunk (x=46..144) — ZERO curve crossings! -->
+  <rect x="46" y="346" width="102" height="72" rx="6" fill="#FFFBEB" stroke="#D97706" stroke-width="1.2"/>
+  <text x="97" y="365" text-anchor="middle" class="pill" fill="#92400E">IMMUTABLE</text>
+  <text x="97" y="378" text-anchor="middle" class="pill" fill="#92400E">TRUTH</text>
+  <text x="97" y="395" text-anchor="middle" class="mono-sm" fill="#78350F">.kaze/anchor/</text>
+  <text x="97" y="409" text-anchor="middle" class="tick" fill="#92400E">All KL vs M₀</text>
+  <path d="M 149 308 L 97 308 L 97 346" fill="none" stroke="#D97706" stroke-width="1.2" stroke-dasharray="3 2"/>
+
+  <!-- Fork Curves cleanly to the RIGHT of x=158 -> 4 Parallel Track Rails (y=358, 414, 470, 526) -->
+  <path d="M 164 314 C 174 336, 180 358, 206 358" fill="none" stroke="#1D4ED8" stroke-width="2"/>
+  <path d="M 162 316 C 172 368, 178 414, 206 414" fill="none" stroke="#047857" stroke-width="2"/>
+  <path d="M 160 317 C 170 400, 174 470, 206 470" fill="none" stroke="#B45309" stroke-width="2"/>
+  <path d="M 158 317 C 166 436, 170 526, 206 526" fill="none" stroke="#6D28D9" stroke-width="2"/>
+
+  <!-- ==================== 4 PARALLEL TRACK RAILS (x=206..618 + `kept` at x=626) ==================== -->
+  <!-- Track 1: explore/compression (y=358) -->
+  <line x1="206" y1="358" x2="612" y2="358" stroke="#1D4ED8" stroke-width="2.2"/>
+  <circle cx="216" cy="358" r="4.5" fill="#EFF6FF" stroke="#1D4ED8" stroke-width="2"/>
+  <path d="M 358 358 L 374 342" fill="none" stroke="#94A3B8" stroke-width="1.2" stroke-dasharray="3 2"/>
+  <text x="378" y="344" class="tick" fill="#94A3B8">× Ph1 NO-GO</text>
+  <circle cx="476" cy="358" r="6" fill="#1D4ED8" stroke="#FFFFFF" stroke-width="2"/>
+  <circle cx="612" cy="358" r="4.5" fill="#FFFFFF" stroke="#1D4ED8" stroke-width="2"/>
+  <text x="622" y="361" class="tick" fill="#1D4ED8">kept</text>
+  <rect x="228" y="344" width="124" height="22" rx="4" fill="#EFF6FF" stroke="#BFDBFE" stroke-width="1"/>
+  <text x="290" y="359" text-anchor="middle" class="mono-sm" fill="#1E3A8A">explore/compression</text>
+  <text x="290" y="379" text-anchor="middle" class="tick" fill="#1E3A8A">FP6/INT4 · k8v4</text>
+
+  <!-- Track 2: explore/speculation (y=414) -->
+  <line x1="206" y1="414" x2="612" y2="414" stroke="#047857" stroke-width="2.2"/>
+  <circle cx="216" cy="414" r="4.5" fill="#ECFDF5" stroke="#047857" stroke-width="2"/>
+  <path d="M 358 414 L 374 398" fill="none" stroke="#94A3B8" stroke-width="1.2" stroke-dasharray="3 2"/>
+  <text x="378" y="400" class="tick" fill="#94A3B8">× Ph1 NO-GO</text>
+  <circle cx="476" cy="414" r="6" fill="#047857" stroke="#FFFFFF" stroke-width="2"/>
+  <circle cx="612" cy="414" r="4.5" fill="#FFFFFF" stroke="#047857" stroke-width="2"/>
+  <text x="622" y="417" class="tick" fill="#047857">kept</text>
+  <rect x="228" y="400" width="124" height="22" rx="4" fill="#ECFDF5" stroke="#A7F3D0" stroke-width="1"/>
+  <text x="290" y="415" text-anchor="middle" class="mono-sm" fill="#065F46">explore/speculation</text>
+  <text x="290" y="435" text-anchor="middle" class="tick" fill="#065F46">Dynamic tree · Top-16</text>
+
+  <!-- Track 3: explore/sparsity (y=470) -->
+  <line x1="206" y1="470" x2="612" y2="470" stroke="#B45309" stroke-width="2.2"/>
+  <circle cx="216" cy="470" r="4.5" fill="#FFFBEB" stroke="#B45309" stroke-width="2"/>
+  <path d="M 358 470 L 374 454" fill="none" stroke="#94A3B8" stroke-width="1.2" stroke-dasharray="3 2"/>
+  <text x="378" y="456" class="tick" fill="#94A3B8">× Ph1 NO-GO</text>
+  <circle cx="476" cy="470" r="6" fill="#B45309" stroke="#FFFFFF" stroke-width="2"/>
+  <circle cx="612" cy="470" r="4.5" fill="#FFFFFF" stroke="#B45309" stroke-width="2"/>
+  <text x="622" y="473" class="tick" fill="#B45309">kept</text>
+  <rect x="228" y="456" width="124" height="22" rx="4" fill="#FFFBEB" stroke="#FCD34D" stroke-width="1"/>
+  <text x="290" y="471" text-anchor="middle" class="mono-sm" fill="#78350F">explore/sparsity</text>
+  <text x="290" y="491" text-anchor="middle" class="tick" fill="#78350F">MoE Top-K · KV pages</text>
+
+  <!-- Track 4: explore/topology (y=526) -->
+  <line x1="206" y1="526" x2="612" y2="526" stroke="#6D28D9" stroke-width="2.2"/>
+  <circle cx="216" cy="526" r="4.5" fill="#F5F3FF" stroke="#6D28D9" stroke-width="2"/>
+  <path d="M 358 526 L 374 510" fill="none" stroke="#94A3B8" stroke-width="1.2" stroke-dasharray="3 2"/>
+  <text x="378" y="512" class="tick" fill="#94A3B8">× Ph1 NO-GO</text>
+  <circle cx="476" cy="526" r="6" fill="#6D28D9" stroke="#FFFFFF" stroke-width="2"/>
+  <circle cx="612" cy="526" r="4.5" fill="#FFFFFF" stroke="#6D28D9" stroke-width="2"/>
+  <text x="622" y="529" class="tick" fill="#6D28D9">kept</text>
+  <rect x="228" y="512" width="124" height="22" rx="4" fill="#F5F3FF" stroke="#DDD6FE" stroke-width="1"/>
+  <text x="290" y="527" text-anchor="middle" class="mono-sm" fill="#4C1D95">explore/topology</text>
+  <text x="290" y="547" text-anchor="middle" class="tick" fill="#4C1D95">Call.lane · memop _v2</text>
+
+  <!-- Clean Dependency-Ordered Replay Arrows arching cleanly into Stage 2 Box (zero overlap with `kept`!) -->
+  <path d="M 482 356 C 538 340, 610 384, 658 384" fill="none" stroke="#1D4ED8" stroke-width="1.6" marker-end="url(#arrBlue)"/>
+  <circle cx="556" cy="350" r="8" fill="#1D4ED8"/>
+  <text x="556" y="353.5" text-anchor="middle" class="pill" fill="#FFFFFF">1</text>
+
+  <path d="M 482 414 C 544 432, 610 434, 658 434" fill="none" stroke="#047857" stroke-width="1.6" marker-end="url(#arrSage)"/>
+  <circle cx="556" cy="432" r="8" fill="#047857"/>
+  <text x="556" y="435.5" text-anchor="middle" class="pill" fill="#FFFFFF">2</text>
+
+  <path d="M 482 472 C 544 492, 610 492, 658 492" fill="none" stroke="#B45309" stroke-width="1.5" stroke-dasharray="4 3" marker-end="url(#arrAmb)"/>
+  <circle cx="556" cy="490" r="8" fill="#B45309"/>
+  <text x="556" y="493.5" text-anchor="middle" class="pill" fill="#FFFFFF">3</text>
+
+  <path d="M 482 528 C 544 550, 616 544, 658 538" fill="none" stroke="#6D28D9" stroke-width="1.5" stroke-dasharray="4 3" marker-end="url(#arrPlum)"/>
+  <circle cx="556" cy="544" r="8" fill="#6D28D9"/>
+  <text x="556" y="547.5" text-anchor="middle" class="pill" fill="#FFFFFF">4</text>
+
+  <!-- ==================== STAGE 2: COUPLED INTEGRATION & 4-WAY ABLATION ==================== -->
+  <rect x="664" y="330" width="352" height="232" rx="8" fill="#FFFFFF" stroke="#BE123C" stroke-width="1.5"/>
+  <rect x="664" y="330" width="352" height="28" rx="8" fill="#FFF1F2"/>
+  <rect x="664" y="348" width="352" height="10" fill="#FFF1F2"/>
+  <line x1="664" y1="358" x2="1016" y2="358" stroke="#FECDD3" stroke-width="1"/>
+  <text x="678" y="348" class="mono" fill="#881337">integrate/&lt;combo&gt;</text>
+  <text x="1004" y="348" text-anchor="end" class="tick" fill="#BE123C">replayed from M₀ · preserved</text>
+
+  <!-- 4-Way Coupling Ablation Bar Chart (x=678..1002, y=386..492) -->
+  <text x="678" y="378" class="pill" fill="#334155">MANDATORY 4-WAY COUPLING ABLATION (TPS MULTIPLIER)</text>
+  <rect x="678" y="386" width="324" height="108" rx="5" fill="#F8FAFC" stroke="#E2E8F0" stroke-width="1"/>
+
+  <!-- Baseline 1.00x dashed line with clean LEFT label (zero collision with bars!) -->
+  <line x1="726" y1="452" x2="994" y2="452" stroke="#CBD5E1" stroke-width="1" stroke-dasharray="3 2"/>
+  <text x="722" y="455" text-anchor="end" class="tick">1.00×</text>
+
+  <!-- Bar 1: M0 -->
+  <rect x="742" y="452" width="42" height="24" rx="3" fill="#94A3B8"/>
+  <text x="763" y="446" text-anchor="middle" class="mono-sm" fill="#334155">1.00×</text>
+  <text x="763" y="488" text-anchor="middle" class="tick">M₀</text>
+
+  <!-- Bar 2: Track A -->
+  <rect x="808" y="436" width="42" height="40" rx="3" fill="#2563EB"/>
+  <text x="829" y="430" text-anchor="middle" class="mono-sm" fill="#1E3A8A">1.32×</text>
+  <text x="829" y="488" text-anchor="middle" class="tick">Track A</text>
+
+  <!-- Bar 3: Track B -->
+  <rect x="874" y="438" width="42" height="38" rx="3" fill="#059669"/>
+  <text x="895" y="432" text-anchor="middle" class="mono-sm" fill="#065F46">1.28×</text>
+  <text x="895" y="488" text-anchor="middle" class="tick">Track B</text>
+
+  <!-- Bar 4: A + B -->
+  <rect x="940" y="406" width="42" height="70" rx="3" fill="#BE123C"/>
+  <text x="961" y="400" text-anchor="middle" class="mono-sm" fill="#881337">1.74×</text>
+  <text x="961" y="488" text-anchor="middle" class="pill" fill="#881337">A + B</text>
+
+  <!-- Coupling checks below bar chart (generous right margin inside x=1016!) -->
+  <text x="678" y="512" class="body">• Proves compounding (1+1 ≥ 2): quant keeps AL, overlap holds</text>
+  <text x="678" y="529" class="body">• Rollback check: --feature none switches restore exact M₀</text>
+  <text x="678" y="546" class="body">• Full G0–G6 pass + committed results/integrate/&lt;combo&gt;/</text>
+
+  <!-- Clean Promotion Arrow: exits right of Stage 2 at y=344 and curves UP cleanly into M1 without crossing card! -->
+  <path d="M 1016 344 C 1054 344, 1054 308, 1081 308" fill="none" stroke="#BE123C" stroke-width="2.2" marker-end="url(#arrRose)"/>
+
+  <!-- M1 Node -->
+  <circle cx="1092" cy="308" r="9.5" fill="#047857" stroke="#FFFFFF" stroke-width="2.5"/>
+  <text x="1092" y="292" text-anchor="middle" class="mono" fill="#065F46">main @ M₁</text>
+
+  <!-- Human PR Promotion Box cleanly BELOW the promotion curve (zero crossing!) -->
+  <rect x="1030" y="366" width="124" height="58" rx="6" fill="#ECFDF5" stroke="#047857" stroke-width="1.3"/>
+  <text x="1092" y="385" text-anchor="middle" class="pill" fill="#065F46">HUMAN PR</text>
+  <text x="1092" y="399" text-anchor="middle" class="tick" fill="#065F46">Promotes M₁ to main</text>
+  <text x="1092" y="413" text-anchor="middle" class="tick" fill="#047857">Re-enter Optimize ≥5%</text>
+  <line x1="1092" y1="318" x2="1092" y2="366" stroke="#047857" stroke-width="1.2" stroke-dasharray="3 2"/>
+
+  <!-- Academic Caption -->
+  <line x1="28" y1="596" x2="1172" y2="596" stroke="#E2E8F0" stroke-width="1"/>
+  <text x="28" y="617" class="cap">
+    <tspan class="cap-b">Figure 3.</tspan>
+    Algorithmic Exploration &amp; Coupled Integration. (a) Four-lever orthogonal decomposition of the inference throughput equation. (b) Stage 1 parallel
+  </text>
+  <text x="28" y="633" class="cap">
+    explore/* tracks (all preserved) feeding dependency-ordered replay ①→④ into integrate/&lt;combo&gt;, gated by 4-way coupling ablation prior to PR M₁.
+  </text>
+</svg>

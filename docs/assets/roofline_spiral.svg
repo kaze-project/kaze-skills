@@ -1,0 +1,239 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 546" width="1200" height="546" role="img" aria-label="Figure 1: The Kaze Roofline Spiral">
+  <defs>
+    <marker id="arrDark" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 0 1.2 L 9.5 5 L 0 8.8 z" fill="#334155"/>
+    </marker>
+    <marker id="arrSage" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1.2 L 9.5 5 L 0 8.8 z" fill="#047857"/>
+    </marker>
+    <marker id="arrPlum" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1.2 L 9.5 5 L 0 8.8 z" fill="#6D28D9"/>
+    </marker>
+    <marker id="arrAmb" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 0 1.2 L 9.5 5 L 0 8.8 z" fill="#B45309"/>
+    </marker>
+    <marker id="arrBlue" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 0 1.2 L 9.5 5 L 0 8.8 z" fill="#1D4ED8"/>
+    </marker>
+    <style>
+      .paper-title { font: 700 18px Inter, 'Helvetica Neue', Arial, sans-serif; fill: #0F172A; letter-spacing: -0.2px; }
+      .panel-lbl { font: 700 13.5px Inter, 'Helvetica Neue', Arial, sans-serif; fill: #0F172A; }
+      .sec-sub { font: 400 11.2px Inter, 'Helvetica Neue', Arial, sans-serif; fill: #475569; }
+      .axis-lbl { font: 600 11px Inter, 'Helvetica Neue', Arial, sans-serif; fill: #334155; }
+      .tick { font: 400 9.8px Inter, 'Helvetica Neue', Arial, sans-serif; fill: #64748B; }
+      .math { font: italic 700 12.5px Georgia, 'Times New Roman', serif; }
+      .math-sm { font: italic 700 10.5px Georgia, 'Times New Roman', serif; }
+      .card-h { font: 700 12.8px Inter, 'Helvetica Neue', Arial, sans-serif; }
+      .card-b { font: 400 10.8px Inter, 'Helvetica Neue', Arial, sans-serif; fill: #334155; }
+      .mono { font: 600 10.2px 'JetBrains Mono', Consolas, ui-monospace, monospace; }
+      .pill { font: 700 9.2px Inter, 'Helvetica Neue', Arial, sans-serif; letter-spacing: 0.3px; }
+      .cap-b { font: 700 11.5px Inter, 'Helvetica Neue', Arial, sans-serif; fill: #0F172A; }
+      .cap { font: 400 11.5px Inter, 'Helvetica Neue', Arial, sans-serif; fill: #475569; }
+    </style>
+  </defs>
+
+  <!-- Pure White Academic Canvas -->
+  <rect x="0" y="0" width="1200" height="546" fill="#FFFFFF"/>
+  <rect x="1" y="1" width="1198" height="544" rx="8" fill="#FFFFFF" stroke="#E2E8F0" stroke-width="1"/>
+
+  <!-- Top Header -->
+  <text x="28" y="34" class="paper-title">The Kaze Roofline Spiral</text>
+  <text x="1172" y="34" text-anchor="end" class="sec-sub">Unified, runtime-agnostic engineering loop for kaze-core (schema v7) and kaze-edge (schema edge-1)</text>
+  <line x1="28" y1="46" x2="1172" y2="46" stroke="#E2E8F0" stroke-width="1"/>
+
+  <!-- ====================================================================== -->
+  <!-- PANEL (a): Physical Roofline Trajectory (Log-Log Plot)                 -->
+  <!-- ====================================================================== -->
+  <rect x="28" y="60" width="464" height="420" rx="8" fill="#F8FAFC" stroke="#E2E8F0" stroke-width="1"/>
+  <text x="46" y="84" class="panel-lbl">(a) Physical Roofline Trajectory</text>
+  <text x="46" y="100" class="sec-sub">Fixed-algorithm wall saturation followed by algorithmic ceiling shift</text>
+
+  <!-- Plot Area: x=90..468 (w=378), y=124..424 (h=300) -->
+  <rect x="90" y="124" width="378" height="300" fill="#FFFFFF" stroke="#E2E8F0" stroke-width="1"/>
+
+  <!-- Subtle Log Gridlines -->
+  <g stroke="#F1F5F9" stroke-width="1">
+    <line x1="166" y1="124" x2="166" y2="424"/>
+    <line x1="242" y1="124" x2="242" y2="424"/>
+    <line x1="318" y1="124" x2="318" y2="424"/>
+    <line x1="394" y1="124" x2="394" y2="424"/>
+    <line x1="90" y1="184" x2="468" y2="184"/>
+    <line x1="90" y1="244" x2="468" y2="244"/>
+    <line x1="90" y1="304" x2="468" y2="304"/>
+    <line x1="90" y1="364" x2="468" y2="364"/>
+  </g>
+
+  <!-- Saturation Band along Fixed-Algorithm Roofline M0 -->
+  <polygon points="90,404 252,262 468,262 468,280 259,280 104,416" fill="#D1FAE5" opacity="0.60"/>
+
+  <!-- Algorithmic Expansion Region between M0 and M1 -->
+  <polygon points="90,336 252,190 468,190 468,262 252,262 90,404" fill="#EDE9FE" opacity="0.38"/>
+
+  <!-- Original Fixed-Algorithm Roofline (M0) -->
+  <polyline points="90,404 252,262 468,262" fill="none" stroke="#334155" stroke-width="2.2"/>
+  <text x="458" y="254" text-anchor="end" class="axis-lbl" fill="#334155">Fixed Ceiling (M₀)</text>
+
+  <!-- Expanded Algorithmic Roofline (M1) -->
+  <polyline points="90,336 252,190 468,190" fill="none" stroke="#6D28D9" stroke-width="2.2" stroke-dasharray="6 4"/>
+  <text x="458" y="182" text-anchor="end" class="axis-lbl" fill="#5B21B6">Expanded Ceiling (M₁)</text>
+
+  <!-- Clean non-overlapping slope label along bottom-left of solid M0 slope -->
+  <text x="116" y="415" transform="rotate(-41.2 116 415)" class="tick" fill="#475569">Memory BW (B<tspan dy="2" font-size="7.5">mem</tspan><tspan dy="-2">)</tspan></text>
+  <text x="458" y="275" text-anchor="end" class="tick" fill="#065F46">≥ 90% SOL band (Δ &lt; 5%)</text>
+
+  <!-- Point 1: M0 (Bringup Baseline) -->
+  <circle cx="212" cy="384" r="6" fill="#1D4ED8" stroke="#FFFFFF" stroke-width="2"/>
+  <text x="224" y="388" class="math" fill="#1E3A8A">M₀</text>
+  <text x="224" y="401" class="tick" fill="#1E3A8A">Bringup baseline</text>
+
+  <!-- Arrow 1 -> 2: kaze-optimize (Hit the Wall) -->
+  <path d="M 212 376 C 212 346, 218 324, 228 304" fill="none" stroke="#047857" stroke-width="2.4" marker-end="url(#arrSage)"/>
+  <rect x="234" y="330" width="90" height="22" rx="4" fill="#ECFDF5" stroke="#047857" stroke-width="1"/>
+  <text x="279" y="344" text-anchor="middle" class="pill" fill="#065F46">HIT THE WALL</text>
+
+  <!-- Point 2: M0* (Saturated on M0 Roofline) -->
+  <circle cx="232" cy="294" r="6" fill="#047857" stroke="#FFFFFF" stroke-width="2"/>
+  <text x="245" y="297" class="math" fill="#065F46">M₀*</text>
+  <text x="245" y="310" class="tick" fill="#065F46">SOL saturated</text>
+
+  <!-- Arrow 2 -> 3: kaze-explore (Move the Wall) -->
+  <path d="M 235 286 C 245 252, 260 232, 282 222" fill="none" stroke="#6D28D9" stroke-width="2.4" stroke-dasharray="5 3" marker-end="url(#arrPlum)"/>
+  <rect x="136" y="230" width="98" height="22" rx="4" fill="#F5F3FF" stroke="#6D28D9" stroke-width="1"/>
+  <text x="185" y="244" text-anchor="middle" class="pill" fill="#4C1D95">MOVE THE WALL</text>
+
+  <!-- Point 3: M1 -->
+  <circle cx="290" cy="218" r="6" fill="#6D28D9" stroke="#FFFFFF" stroke-width="2"/>
+  <text x="301" y="229" class="math" fill="#4C1D95">M₁</text>
+
+  <!-- Arrow 3 -> 4: Re-enter kaze-optimize to M1* -->
+  <path d="M 296 212 C 306 202, 318 196, 330 194" fill="none" stroke="#047857" stroke-width="2.2" marker-end="url(#arrSage)"/>
+  <circle cx="340" cy="193" r="5.5" fill="#047857" stroke="#FFFFFF" stroke-width="2"/>
+  <text x="342" y="213" class="math" fill="#065F46">M₁*</text>
+  <text x="342" y="226" class="tick" fill="#065F46">New spiral</text>
+
+  <!-- Axes -->
+  <line x1="90" y1="424" x2="90" y2="120" stroke="#0F172A" stroke-width="1.5" marker-end="url(#arrDark)"/>
+  <line x1="90" y1="424" x2="472" y2="424" stroke="#0F172A" stroke-width="1.5" marker-end="url(#arrDark)"/>
+  <text x="279" y="448" text-anchor="middle" class="axis-lbl">Arithmetic Intensity (FLOP / Byte, log scale)</text>
+  <text x="62" y="274" text-anchor="middle" transform="rotate(-90 62 274)" class="axis-lbl">Effective Throughput (TPS · TFLOP/s, log)</text>
+
+  <!-- Bottom Legend inside Panel (a) -->
+  <g transform="translate(90, 460)">
+    <circle cx="6" cy="5" r="4" fill="#1D4ED8"/>
+    <text x="15" y="9" class="tick">Bringup</text>
+    <circle cx="76" cy="5" r="4" fill="#047857"/>
+    <text x="85" y="9" class="tick">Optimize (ff-only)</text>
+    <circle cx="192" cy="5" r="4" fill="#6D28D9"/>
+    <text x="201" y="9" class="tick">Explore + Integrate</text>
+    <rect x="312" y="1" width="12" height="8" rx="2" fill="#D1FAE5" stroke="#047857" stroke-width="0.8"/>
+    <text x="329" y="9" class="tick">Closed</text>
+  </g>
+
+  <!-- ====================================================================== -->
+  <!-- PANEL (b): Closed-Loop Multi-Skill Orchestration                       -->
+  <!-- ====================================================================== -->
+  <rect x="510" y="60" width="662" height="420" rx="8" fill="#F8FAFC" stroke="#E2E8F0" stroke-width="1"/>
+  <text x="528" y="84" class="panel-lbl">(b) Closed-Loop Multi-Skill Architecture</text>
+  <text x="528" y="100" class="sec-sub">Three mutating skills orchestrated by one shared, read-only physical diagnosis engine</text>
+
+  <!-- Return Spiral Arc across Top -->
+  <path d="M 1061 158 L 1061 124 L 841 124 L 841 150" fill="none" stroke="#6D28D9" stroke-width="1.8" stroke-dasharray="5 3" marker-end="url(#arrPlum)"/>
+  <rect x="856" y="112" width="190" height="22" rx="11" fill="#F5F3FF" stroke="#6D28D9" stroke-width="1"/>
+  <text x="951" y="127" text-anchor="middle" class="pill" fill="#4C1D95">PR → M₁ · NEW SOL ≥ 5%</text>
+
+  <!-- 3 Stage Cards: width=184, gaps=37 (x=528..712, 749..933, 970..1154) -->
+  <!-- Stage 1 Card: kaze-bringup -->
+  <rect x="528" y="158" width="184" height="176" rx="8" fill="#FFFFFF" stroke="#1D4ED8" stroke-width="1.5"/>
+  <rect x="528" y="158" width="184" height="32" rx="8" fill="#EFF6FF"/>
+  <rect x="528" y="180" width="184" height="10" fill="#EFF6FF"/>
+  <line x1="528" y1="190" x2="712" y2="190" stroke="#BFDBFE" stroke-width="1"/>
+  <text x="539" y="179" class="card-h" fill="#1E3A8A">1. kaze-bringup</text>
+  <text x="701" y="178" text-anchor="end" class="mono" fill="#1D4ED8">0 → 1</text>
+
+  <text x="539" y="210" class="card-b">• Empirical tensor probes</text>
+  <text x="539" y="228" class="card-b">• block0 → modular gen/</text>
+  <text x="539" y="246" class="card-b">• L0 + built-in L1 (I1–I5)</text>
+  <text x="539" y="264" class="card-b">• Span-verified Icebreaker</text>
+  <text x="539" y="282" class="card-b">• Freeze .kaze/anchor/</text>
+  <rect x="539" y="296" width="162" height="24" rx="4" fill="#EFF6FF" stroke="#BFDBFE" stroke-width="1"/>
+  <text x="620" y="312" text-anchor="middle" class="mono" fill="#1E3A8A">Branch: main @ M₀</text>
+
+  <!-- Arrow 1 -> 2 (x=712..749, wide 37px gap!) -->
+  <line x1="712" y1="246" x2="743" y2="246" stroke="#1D4ED8" stroke-width="1.8" marker-end="url(#arrBlue)"/>
+  <text x="728" y="238" text-anchor="middle" class="math-sm" fill="#1E3A8A">M₀</text>
+
+  <!-- Stage 2 Card: kaze-optimize -->
+  <rect x="749" y="158" width="184" height="176" rx="8" fill="#FFFFFF" stroke="#047857" stroke-width="1.5"/>
+  <rect x="749" y="158" width="184" height="32" rx="8" fill="#ECFDF5"/>
+  <rect x="749" y="180" width="184" height="10" fill="#ECFDF5"/>
+  <line x1="749" y1="190" x2="933" y2="190" stroke="#A7F3D0" stroke-width="1"/>
+  <text x="760" y="179" class="card-h" fill="#065F46">2. kaze-optimize</text>
+  <text x="922" y="178" text-anchor="end" class="mono" fill="#047857">SOL</text>
+
+  <text x="760" y="210" class="card-b">• Ph1: Macro LHF (8-bit)</text>
+  <text x="760" y="228" class="card-b">• Ph2: Amdahl micro queue</text>
+  <text x="760" y="246" class="card-b">• Solo → 2 GPU + 1 CPU</text>
+  <text x="760" y="264" class="card-b">• Trusted-Main WAL land</text>
+  <text x="760" y="282" class="card-b">• Outer Ralph Epochs</text>
+  <rect x="760" y="296" width="162" height="24" rx="4" fill="#ECFDF5" stroke="#A7F3D0" stroke-width="1"/>
+  <text x="841" y="312" text-anchor="middle" class="mono" fill="#065F46">Branch: main (ff-only)</text>
+
+  <!-- Arrow 2 -> 3 (x=933..970, wide 37px gap!) -->
+  <line x1="933" y1="246" x2="964" y2="246" stroke="#B45309" stroke-width="1.8" marker-end="url(#arrAmb)"/>
+  <text x="950" y="238" text-anchor="middle" class="math-sm" fill="#92400E">&lt;5%</text>
+
+  <!-- Stage 3 Card: kaze-explore -->
+  <rect x="970" y="158" width="184" height="176" rx="8" fill="#FFFFFF" stroke="#6D28D9" stroke-width="1.5"/>
+  <rect x="970" y="158" width="184" height="32" rx="8" fill="#F5F3FF"/>
+  <rect x="970" y="180" width="184" height="10" fill="#F5F3FF"/>
+  <line x1="970" y1="190" x2="1154" y2="190" stroke="#DDD6FE" stroke-width="1"/>
+  <text x="981" y="179" class="card-h" fill="#4C1D95">3. kaze-explore</text>
+  <text x="1143" y="178" text-anchor="end" class="mono" fill="#6D28D9">ALG</text>
+
+  <text x="981" y="210" class="card-b">• 4 orthogonal tracks</text>
+  <text x="981" y="228" class="card-b">• Ph1 falsify (~70% pruned)</text>
+  <text x="981" y="246" class="card-b">• Ph2 Pareto + rollback</text>
+  <text x="981" y="264" class="card-b">• Replay → integrate/*</text>
+  <text x="981" y="282" class="card-b">• 4-way ablation (1+1 ≥ 2)</text>
+  <rect x="981" y="296" width="162" height="24" rx="4" fill="#F5F3FF" stroke="#DDD6FE" stroke-width="1"/>
+  <text x="1062" y="312" text-anchor="middle" class="mono" fill="#4C1D95">explore/* → integrate/*</text>
+
+  <!-- Upward Telemetry Arrows from kaze-roofline -->
+  <line x1="620" y1="380" x2="620" y2="340" stroke="#B45309" stroke-width="1.6" stroke-dasharray="4 3" marker-end="url(#arrAmb)"/>
+  <line x1="841" y1="380" x2="841" y2="340" stroke="#B45309" stroke-width="1.6" stroke-dasharray="4 3" marker-end="url(#arrAmb)"/>
+  <line x1="1062" y1="380" x2="1062" y2="340" stroke="#B45309" stroke-width="1.6" stroke-dasharray="4 3" marker-end="url(#arrAmb)"/>
+
+  <!-- Shared Physics Bus: kaze-roofline -->
+  <rect x="528" y="380" width="626" height="84" rx="8" fill="#FFFBEB" stroke="#D97706" stroke-width="1.5"/>
+  <text x="544" y="403" class="card-h" fill="#78350F">kaze-roofline</text>
+  <rect x="646" y="389" width="194" height="19" rx="9.5" fill="#FEF3C7" stroke="#F59E0B" stroke-width="0.9"/>
+  <text x="743" y="402" text-anchor="middle" class="pill" fill="#92400E">READ-ONLY SHARED PHYSICS ENGINE</text>
+  <text x="1138" y="402" text-anchor="end" class="sec-sub" fill="#78350F">Zero source mutations across all stages</text>
+
+  <!-- 4 Evenly Distributed Chips (x=544..1138, total=594 -> 4*141 + 3*10 = 594) -->
+  <rect x="544" y="418" width="141" height="34" rx="5" fill="#FFFFFF" stroke="#FCD34D" stroke-width="1"/>
+  <text x="614.5" y="433" text-anchor="middle" class="mono" fill="#78350F">On-Device Calibrate</text>
+  <text x="614.5" y="446" text-anchor="middle" class="tick">hw_profile + machine</text>
+
+  <rect x="695" y="418" width="141" height="34" rx="5" fill="#FFFFFF" stroke="#FCD34D" stroke-width="1"/>
+  <text x="765.5" y="433" text-anchor="middle" class="mono" fill="#78350F">4 Physical Modalities</text>
+  <text x="765.5" y="446" text-anchor="middle" class="tick">stream · tc · constr · fuse</text>
+
+  <rect x="846" y="418" width="141" height="34" rx="5" fill="#FFFFFF" stroke="#FCD34D" stroke-width="1"/>
+  <text x="916.5" y="433" text-anchor="middle" class="mono" fill="#78350F">Amdahl Priority Queue</text>
+  <text x="916.5" y="446" text-anchor="middle" class="tick">rank by Δ<tspan dy="2" font-size="7.5">rec</tspan><tspan dy="-2"> (Amdahl)</tspan></text>
+
+  <rect x="997" y="418" width="141" height="34" rx="5" fill="#FFFFFF" stroke="#FCD34D" stroke-width="1"/>
+  <text x="1067.5" y="433" text-anchor="middle" class="mono" fill="#78350F">Escalating Profiler</text>
+  <text x="1067.5" y="446" text-anchor="middle" class="tick">static → nsys → ncu</text>
+
+  <!-- Academic Figure Caption -->
+  <line x1="28" y1="496" x2="1172" y2="496" stroke="#E2E8F0" stroke-width="1"/>
+  <text x="28" y="517" class="cap">
+    <tspan class="cap-b">Figure 1.</tspan>
+    The Kaze Roofline Spiral. (a) Physical progression from Bringup baseline M₀ to fixed-algorithm ceiling saturation M₀* (kaze-optimize), followed by
+  </text>
+  <text x="28" y="533" class="cap">
+    algorithmic ceiling expansion M₁ (kaze-explore) and re-entry into optimization. (b) Closed-loop orchestration across 3 mutating skills and read-only kaze-roofline.
+  </text>
+</svg>

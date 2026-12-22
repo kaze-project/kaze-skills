@@ -10,12 +10,16 @@ $$T_{\text{floor}} = \max\Big(T_{\text{VRAM}} + T_{\text{launch}},\; T_{\text{co
 Where:
 - **R/W-interpolated VRAM bandwidth**:
   $$B_{\text{VRAM}}(r) = r \cdot B_{\text{read}} + (1 - r) \cdot B_{\text{write}}, \quad r = \frac{\text{Bytes}_R}{\text{Bytes}_R + \text{Bytes}_W}$$
-- **Shared Host Memory Controller Contention** (`kaze-edge` concurrent PCIe + CPU):
-  $$B_{\text{PCIe\_ov}} + B_{\text{CPU\_ov}} \le B_{\text{DRAM\_total}} \implies T_{\text{DRAM\_joint}} = \frac{\text{Bytes}_{\text{PCIe}} + \text{Bytes}_{\text{CPU}}}{B_{\text{DRAM\_total}}}$$
-  Never sum solo PCIe + solo CPU ceilings independently.
+- **Shared Host Memory Controller Contention** (`kaze-edge` discrete concurrent PCIe + CPU):
+  $$B_{\text{PCIe\_ov}} + B_{\text{CPU\_ov}} \le B_{\text{DRAM\_local}} \implies T_{\text{DRAM\_joint}} = \frac{\text{Bytes}_{\text{PCIe}} + \text{Bytes}_{\text{CPU}}}{B_{\text{DRAM\_local}}}$$
+  Uses `dram_gpu_local_gbps` by default (`dram_all_numa_gbps` only for explicit `numa: "numa_tp"`). Never sum solo PCIe + solo CPU ceilings independently.
+- **Unified Memory (UMA) Single-Bus Contention** (`integrated: true` SoCs):
+  GPU and CPU share one physical memory controller ($B_{\text{UMA}}$). With `uma_fold: true`, PCIe H2D traffic is zero; without `uma_fold`, a host copy consumes $2 \times \text{Bytes}_{\text{PCIe}}$ on the unified bus. Whenever $\ge 2$ unified streams (`GPU VRAM`, `CPU DRAM`, `uma_copy`) run concurrently:
+  $$T_{\text{UMA\_joint}} = \frac{\text{Bytes}_{\text{GPU\_UMA}} + \text{Bytes}_{\text{CPU}} + \text{Bytes}_{\text{UMA\_copy}}}{B_{\text{UMA}}}$$
+  (`uma_joint` closes at $\ge 90\%$ SOL; prefer keeping routed work on GPU with `uma_fold: true`).
 - **Sync Bubble**:
-  $$T_{\text{bubble}} = \max\big(0,\; T_{\text{step\_wall}} - \sum T_{\text{active\_ops}}\big)$$
-  If $T_{\text{bubble}} / T_{\text{step\_wall}} \ge 10\%$, diagnose with `nsys` before tuning individual kernels.
+  $$T_{\text{bubble}} = \max\big(0,\; T_{\text{step\_wall}} - T_{\text{active\_ref}}\big)$$
+  Uses exact NSYS `gpu_union_active_ms` when present (avoiding `top_k` truncation bias), falling back to $\sum T_{\text{active\_ops}}$. If $T_{\text{bubble}} / T_{\text{step\_wall}} \ge 10\%$, diagnose with `nsys` before tuning individual kernels.
 
 ## 2. Four Operator Modalities
 

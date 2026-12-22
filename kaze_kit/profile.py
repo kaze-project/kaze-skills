@@ -41,17 +41,20 @@ FORBIDDEN_CPU_SYMBOLS = (
 )
 
 SIMD_MNEMONIC_PATTERNS: dict[str, re.Pattern[str]] = {
-    "avx2": re.compile(r"\b(vfmadd|vpdp|vmulps|vaddps|vmovdqu|ymm\d+)\b"),
+    "avx2": re.compile(r"\b(vfmadd\w*|vpdp\w*|vmulps|vaddps|vmovdqu|ymm\d+)\b"),
     "avx_vnni": re.compile(r"\b(vpdpbusd|vpdpbusds|vpdpwssd|vpdpwssds)\b"),
     "avx512": re.compile(r"\bzmm\d+\b"),
     "avx512_vnni": re.compile(r"\b(vpdpbusd|vpdpbusds|vpdpwssd|vpdpwssds)\b.*\bzmm\d+\b"),
     "avx512_bf16": re.compile(r"\b(vdpbf16ps|vcvtneps2bf16|vcvtne2ps2bf16)\b"),
     "amx": re.compile(r"\b(tdpbf16ps|tdpbssd|tdpbusd|tdpbuud|tdpfp16ps|tileloadd)\b"),
-    "neon": re.compile(r"\b(fmla|fmul|fadd|sdot|udot|bfmmla|bfdot)\b|\bv\d+\.[248][bhsd]\b"),
+    "neon": re.compile(r"\b(fmla|sdot|udot|usdot|bfmmla|bfdot|smmla|ummla|usmmla)\b|\bv\d+\.(?:16b|[248][bhsd])\b"),
+    "dotprod": re.compile(r"\b(sdot|udot|usdot|sudot)\b"),
     "bf16": re.compile(r"\b(bfmmla|bfdot|bfmlalb|bfmlalt)\b"),
     "i8mm": re.compile(r"\b(smmla|ummla|usmmla|usdot)\b"),
-    "sve": re.compile(r"\b(z\d+\.[bhsd]|ptrue|whilelt)\b"),
-    "sve2": re.compile(r"\b(z\d+\.[bhsd]|sqrdmlah|mlalb|mlalt)\b"),
+    "sve": re.compile(r"\b(z\d+\.[bhsd]|ptrue|whilel[to])\b"),
+    "sve2": re.compile(
+        r"\b(z\d+\.[bhsd]|ptrue|whilel[to]|sqrdmlah|mlalb|mlalt|smmla|ummla|usmmla|bfmmla|bfdot|sdot|udot|usdot)\b"
+    ),
 }
 
 _TIME_UNIT_TO_US: dict[str, float] = {
@@ -502,7 +505,10 @@ def compare_ncu_reports(base: dict[str, Any], cand: dict[str, Any]) -> dict[str,
                 "base_duration_us": round(b_dur, 3),
                 "cand_duration_us": round(c_dur, 3),
                 "speedup_pct": round(delta_pct, 2),
-                "dram_sol_pct": cm.get("dram__throughput.avg.pct_of_peak_sustained_elapsed"),
+                "dram_sol_pct": cm.get(
+                    "dram__throughput.avg.pct_of_peak_sustained_elapsed",
+                    cm.get("gpu__compute_memory_throughput.avg.pct_of_peak_sustained_elapsed"),
+                ),
                 "compute_sol_pct": cm.get("sm__throughput.avg.pct_of_peak_sustained_elapsed"),
                 "top_stalls": [{"metric": s, "value": round(v, 3)} for s, v in top_stalls],
                 "line_hotspots": cand_map.get(kname, {}).get("line_hotspots", [])[:5],

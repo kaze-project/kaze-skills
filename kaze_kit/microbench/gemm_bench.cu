@@ -98,6 +98,41 @@ static double median(std::vector<double> v) {
   return v[v.size() / 2];
 }
 
+static size_t read_linux_mem_available_bytes() {
+#ifdef __linux__
+  FILE* f = fopen("/proc/meminfo", "r");
+  if (!f) return 0;
+  char line[256];
+  size_t avail = 0;
+  while (fgets(line, sizeof(line), f)) {
+    unsigned long long kib = 0;
+    if (sscanf(line, "MemAvailable: %llu kB", &kib) == 1) {
+      avail = (size_t)kib * 1024ULL;
+      break;
+    }
+  }
+  fclose(f);
+  return avail;
+#else
+  return 0;
+#endif
+}
+
+static size_t effective_free_gpu_bytes(const cudaDeviceProp& prop, size_t free_mem, size_t total_mem) {
+  if (!prop.integrated) return free_mem;
+  size_t avail = read_linux_mem_available_bytes();
+  if (avail == 0) return free_mem;
+  size_t uma_safe = std::min(total_mem, (avail / 4) * 3);
+  return std::max(free_mem, uma_safe);
+}
+
+#if defined(CUBLAS_VER_MAJOR) && \
+    (CUBLAS_VER_MAJOR >= 13 || (CUBLAS_VER_MAJOR == 12 && CUBLAS_VER_MINOR >= 8))
+#define KAZE_HAS_NVFP4_CUBLASLT 1
+#else
+#define KAZE_HAS_NVFP4_CUBLASLT 0
+#endif
+
 struct GemmSpec {
   const char* name;
   cudaDataType_t ta;
@@ -110,6 +145,7 @@ struct GemmSpec {
   size_t elem_c;
   bool needs_fp8_scales;
   bool fast_accum;
+  bool is_nvfp4;
   int min_cc;  // major * 10 + minor
 };
 
@@ -125,11 +161,14 @@ struct GemmResult {
 static GemmResult run_gemm_shape(cublasLtHandle_t lt, const GemmSpec& sp,
                                  int m, int n, int k, void* dA, void* dB,
                                  void* dC, void* dWs, size_t ws_bytes,
-                                 float* dScale, const uint4* dFlush,
-                                 uint4* dFlushSink, size_t flush_elems,
-                                 int flush_grid, int warmup, int iters,
-                                 int burn_ms) {
+                                 float* dScale, void* dSfA, void* dSfB,
+                                 const uint4* dFlush, uint4* dFlushSink,
+                                 size_t flush_elems, int flush_grid,
+                                 int warmup, int iters, int burn_ms) {
   GemmResult res{m, n, k, 0.0, 0.0, false};
+  if (sp.is_nvfp4 && ((m % 16) != 0 || (n % 16) != 0 || (k % 32) != 0)) {
+    return res;
+  }
 
   cublasLtMatmulDesc_t desc = nullptr;
   cublasLtMatrixLayout_t layA = nullptr, layB = nullptr, layC = nullptr;
@@ -147,7 +186,7 @@ static GemmResult run_gemm_shape(cublasLtHandle_t lt, const GemmSpec& sp,
     return res;
   }
 
-  // Compute C_col(N, M) = B_col(N, K) * A_col(K, M) => TN layout (standard FP8/BF16 fast path).
+  // Compute C_col(N, M) = B_col(N, K) * A_col(K, M) => TN layout (standard FP8/BF16/NVFP4 fast path).
   cublasOperation_t op_t = CUBLAS_OP_T;
   cublasOperation_t op_n = CUBLAS_OP_N;
   if (cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_TRANSA, &op_t, sizeof(op_t)) != CUBLAS_STATUS_SUCCESS ||
@@ -162,6 +201,26 @@ static GemmResult run_gemm_shape(cublasLtHandle_t lt, const GemmSpec& sp,
       return res;
     }
   }
+#if KAZE_HAS_NVFP4_CUBLASLT
+  if (sp.is_nvfp4) {
+    if (!dSfA || !dSfB) {
+      cleanup();
+      return res;
+    }
+    cublasLtMatmulMatrixScale_t scale_mode = CUBLASLT_MATMUL_MATRIX_SCALE_VEC16_UE4M3;
+    // Note: cuBLASLt operand A is B_col(K, N) and operand B is A_col(K, M).
+    if (cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_A_SCALE_MODE, &scale_mode, sizeof(scale_mode)) != CUBLAS_STATUS_SUCCESS ||
+        cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_B_SCALE_MODE, &scale_mode, sizeof(scale_mode)) != CUBLAS_STATUS_SUCCESS ||
+        cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, &dSfB, sizeof(dSfB)) != CUBLAS_STATUS_SUCCESS ||
+        cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, &dSfA, sizeof(dSfA)) != CUBLAS_STATUS_SUCCESS) {
+      cleanup();
+      return res;
+    }
+  }
+#else
+  (void)dSfA;
+  (void)dSfB;
+#endif
 #if defined(CUDART_VERSION) && CUDART_VERSION >= 11080
   if (sp.fast_accum) {
     int8_t fast_accum = 1;
@@ -180,12 +239,28 @@ static GemmResult run_gemm_shape(cublasLtHandle_t lt, const GemmSpec& sp,
     cleanup();
     return res;
   }
+  if (sp.is_nvfp4) {
+    cublasLtOrder_t order_col = CUBLASLT_ORDER_COL;
+    (void)cublasLtMatrixLayoutSetAttribute(layA, CUBLASLT_MATRIX_LAYOUT_ORDER, &order_col, sizeof(order_col));
+    (void)cublasLtMatrixLayoutSetAttribute(layB, CUBLASLT_MATRIX_LAYOUT_ORDER, &order_col, sizeof(order_col));
+    (void)cublasLtMatrixLayoutSetAttribute(layC, CUBLASLT_MATRIX_LAYOUT_ORDER, &order_col, sizeof(order_col));
+  }
 
   const int kMaxAlgos = 8;
   cublasLtMatmulHeuristicResult_t algos[kMaxAlgos];
   int found = 0;
   cublasStatus_t hs = cublasLtMatmulAlgoGetHeuristic(
       lt, desc, layA, layB, layC, layC, pref, kMaxAlgos, algos, &found);
+#if defined(CUDART_VERSION) && CUDART_VERSION >= 11080
+  if ((hs != CUBLAS_STATUS_SUCCESS || found == 0) && sp.fast_accum) {
+    int8_t fast_accum = 0;
+    (void)cublasLtMatmulDescSetAttribute(
+        desc, CUBLASLT_MATMUL_DESC_FAST_ACCUM, &fast_accum, sizeof(fast_accum));
+    found = 0;
+    hs = cublasLtMatmulAlgoGetHeuristic(
+        lt, desc, layA, layB, layC, layC, pref, kMaxAlgos, algos, &found);
+  }
+#endif
   if (hs != CUBLAS_STATUS_SUCCESS || found == 0) {
     cleanup();
     return res;
@@ -200,45 +275,63 @@ static GemmResult run_gemm_shape(cublasLtHandle_t lt, const GemmSpec& sp,
   CUDA_CHECK(cudaEventCreate(&ev1));
 
   // Pick fastest heuristic algo under cold-L2 conditions (2 timed runs, checking status).
-  int best_idx = -1;
-  float best_ms = 1e30f;
-  for (int a = 0; a < found; ++a) {
-    cublasStatus_t st = cublasLtMatmul(
-        lt, desc, alpha_ptr, dB, layA, dA, layB, beta_ptr, dC, layC, dC, layC,
-        &algos[a].algo, dWs, ws_bytes, 0);
-    if (st != CUBLAS_STATUS_SUCCESS) continue;
-    if (cudaDeviceSynchronize() != cudaSuccess) {
-      cudaGetLastError();
-      continue;
-    }
-    bool algo_ok = true;
-    float total_ms = 0.0f;
-    for (int r = 0; r < 2; ++r) {
-      k_flush_l2<<<flush_grid, 256>>>(dFlush, flush_elems, dFlushSink);
-      CUDA_CHECK(cudaGetLastError());
-      CUDA_CHECK(cudaEventRecord(ev0));
-      cublasStatus_t st_r = cublasLtMatmul(
+  auto pick_best_algo = [&]() -> int {
+    int best_idx = -1;
+    float best_ms = 1e30f;
+    for (int a = 0; a < found; ++a) {
+      cublasStatus_t st = cublasLtMatmul(
           lt, desc, alpha_ptr, dB, layA, dA, layB, beta_ptr, dC, layC, dC, layC,
           &algos[a].algo, dWs, ws_bytes, 0);
-      if (st_r != CUBLAS_STATUS_SUCCESS) {
-        algo_ok = false;
-        break;
-      }
-      CUDA_CHECK(cudaEventRecord(ev1));
-      if (cudaEventSynchronize(ev1) != cudaSuccess) {
+      if (st != CUBLAS_STATUS_SUCCESS) continue;
+      if (cudaDeviceSynchronize() != cudaSuccess) {
         cudaGetLastError();
-        algo_ok = false;
-        break;
+        continue;
       }
-      float rep_ms = 0.0f;
-      CUDA_CHECK(cudaEventElapsedTime(&rep_ms, ev0, ev1));
-      total_ms += rep_ms;
+      bool algo_ok = true;
+      float total_ms = 0.0f;
+      for (int r = 0; r < 2; ++r) {
+        k_flush_l2<<<flush_grid, 256>>>(dFlush, flush_elems, dFlushSink);
+        CUDA_CHECK(cudaGetLastError());
+        CUDA_CHECK(cudaEventRecord(ev0));
+        cublasStatus_t st_r = cublasLtMatmul(
+            lt, desc, alpha_ptr, dB, layA, dA, layB, beta_ptr, dC, layC, dC, layC,
+            &algos[a].algo, dWs, ws_bytes, 0);
+        if (st_r != CUBLAS_STATUS_SUCCESS) {
+          algo_ok = false;
+          break;
+        }
+        CUDA_CHECK(cudaEventRecord(ev1));
+        if (cudaEventSynchronize(ev1) != cudaSuccess) {
+          cudaGetLastError();
+          algo_ok = false;
+          break;
+        }
+        float rep_ms = 0.0f;
+        CUDA_CHECK(cudaEventElapsedTime(&rep_ms, ev0, ev1));
+        total_ms += rep_ms;
+      }
+      if (algo_ok && total_ms < best_ms) {
+        best_ms = total_ms;
+        best_idx = a;
+      }
     }
-    if (algo_ok && total_ms < best_ms) {
-      best_ms = total_ms;
-      best_idx = a;
+    return best_idx;
+  };
+
+  int best_idx = pick_best_algo();
+#if defined(CUDART_VERSION) && CUDART_VERSION >= 11080
+  if (best_idx < 0 && sp.fast_accum) {
+    int8_t fast_accum = 0;
+    (void)cublasLtMatmulDescSetAttribute(
+        desc, CUBLASLT_MATMUL_DESC_FAST_ACCUM, &fast_accum, sizeof(fast_accum));
+    found = 0;
+    if (cublasLtMatmulAlgoGetHeuristic(
+            lt, desc, layA, layB, layC, layC, pref, kMaxAlgos, algos, &found) == CUBLAS_STATUS_SUCCESS &&
+        found > 0) {
+      best_idx = pick_best_algo();
     }
   }
+#endif
 
   if (best_idx >= 0) {
     if (burn_ms > 0) {
@@ -379,18 +472,25 @@ int main(int argc, char** argv) {
   size_t l2_bytes = (prop.l2CacheSize > 0) ? (size_t)prop.l2CacheSize : (4ULL << 20);
   size_t free_mem = 0, total_mem = 0;
   CUDA_CHECK(cudaMemGetInfo(&free_mem, &total_mem));
+  size_t eff_free = effective_free_gpu_bytes(prop, free_mem, total_mem);
+  size_t budget_base = prop.integrated ? std::min<size_t>(eff_free, 3ULL << 30) : eff_free;
 
-  size_t flush_bytes = std::min<size_t>(std::max<size_t>(128ULL << 20, l2_bytes * 8), free_mem / 5);
+  size_t flush_bytes = std::min<size_t>(std::max<size_t>(128ULL << 20, l2_bytes * 8), budget_base / 5);
   flush_bytes = (flush_bytes / sizeof(uint4)) * sizeof(uint4);
-  size_t ws_bytes = std::min<size_t>(32ULL << 20, free_mem / 16);
+  size_t ws_bytes = std::min<size_t>(32ULL << 20, budget_base / 16);
 
+  auto sf_bytes = [](int rows, int k_dim) -> size_t {
+    size_t r = (((size_t)rows + 127) / 128) * 128;
+    size_t c = ((((size_t)k_dim + 15) / 16) + 3) / 4 * 4;
+    return std::max<size_t>(512, r * c);
+  };
   auto mem_need = [&](int m) -> size_t {
     return (size_t)m * (size_t)k * 2 + (size_t)m * (size_t)n * 4 + (size_t)n * (size_t)k * 2 +
-           flush_bytes + ws_bytes + sizeof(float) + sizeof(uint4);
+           sf_bytes(m, k) + sf_bytes(n, k) + flush_bytes + ws_bytes + sizeof(float) + sizeof(uint4);
   };
 
-  // Filter m_list / cap max_m safely for small-VRAM GPUs (C may be int32).
-  size_t max_budget = (free_mem * 2) / 3;
+  // Filter m_list / cap max_m safely for small-VRAM GPUs and UMA SoCs (C may be int32).
+  size_t max_budget = (budget_base * 2) / 3;
   int max_m = 0;
   if (burn_ms > 0) {
     // Burn mode caps max_m <= 4096 (do not allocate for sweep m_list's 8192).
@@ -418,9 +518,9 @@ int main(int argc, char** argv) {
   }
 
   size_t final_need = mem_need(max_m);
-  if (final_need > free_mem) {
-    fprintf(stderr, "Insufficient free GPU memory: need %zu bytes (M=%d, N=%d, K=%d), free %zu bytes\n",
-            final_need, max_m, n, k, free_mem);
+  if (final_need > eff_free || flush_bytes < sizeof(uint4)) {
+    fprintf(stderr, "Insufficient free GPU memory: need %zu bytes (M=%d, N=%d, K=%d), eff_free %zu bytes\n",
+            final_need, max_m, n, k, eff_free);
     return 1;
   }
 
@@ -428,8 +528,11 @@ int main(int argc, char** argv) {
   size_t max_a = align16((size_t)max_m * (size_t)k * 2);
   size_t max_b = align16((size_t)n * (size_t)k * 2);
   size_t max_c = align16((size_t)max_m * (size_t)n * 4);
+  size_t sf_a_bytes = align16(sf_bytes(max_m, k));
+  size_t sf_b_bytes = align16(sf_bytes(n, k));
 
   void *dA = nullptr, *dB = nullptr, *dC = nullptr, *dWs = nullptr;
+  void *dSfA = nullptr, *dSfB = nullptr;
   uint4* dFlush = nullptr;
   uint4* dFlushSink = nullptr;
   float* dScale = nullptr;
@@ -437,6 +540,8 @@ int main(int argc, char** argv) {
   CUDA_CHECK(cudaMalloc(&dB, max_b));
   CUDA_CHECK(cudaMalloc(&dC, max_c));
   CUDA_CHECK(cudaMalloc(&dWs, ws_bytes));
+  CUDA_CHECK(cudaMalloc(&dSfA, sf_a_bytes));
+  CUDA_CHECK(cudaMalloc(&dSfB, sf_b_bytes));
   CUDA_CHECK(cudaMalloc(&dFlush, flush_bytes));
   CUDA_CHECK(cudaMalloc(&dFlushSink, sizeof(uint4)));
   CUDA_CHECK(cudaMalloc(&dScale, sizeof(float)));
@@ -449,6 +554,9 @@ int main(int argc, char** argv) {
   CUDA_CHECK(cudaGetLastError());
   k_fill_finite_random_u4<<<flush_grid, 256>>>(dFlush, flush_elems, 0x9999aaaabbbbccccULL);
   CUDA_CHECK(cudaGetLastError());
+  // 0x38 = 1.0 in UE4M3 (exp=7, bias=7, mant=0) for block-scaled NVFP4 factors.
+  CUDA_CHECK(cudaMemset(dSfA, 0x38, sf_a_bytes));
+  CUDA_CHECK(cudaMemset(dSfB, 0x38, sf_b_bytes));
   CUDA_CHECK(cudaMemset(dC, 0x00, max_c));
   CUDA_CHECK(cudaMemset(dFlushSink, 0x00, sizeof(uint4)));
   float one = 1.0f;
@@ -459,13 +567,17 @@ int main(int argc, char** argv) {
   LT_CHECK(cublasLtCreate(&lt));
 
   std::vector<GemmSpec> specs = {
-      {"bf16", CUDA_R_16BF, CUDA_R_16BF, CUDA_R_16BF, CUDA_R_32F, CUBLAS_COMPUTE_32F, 2, 2, 2, false, false, 80},
-      {"fp16", CUDA_R_16F,  CUDA_R_16F,  CUDA_R_16F,  CUDA_R_32F, CUBLAS_COMPUTE_32F, 2, 2, 2, false, false, 70},
-      {"int8", CUDA_R_8I,   CUDA_R_8I,   CUDA_R_32I,  CUDA_R_32I, CUBLAS_COMPUTE_32I, 1, 1, 4, false, false, 75},
+      {"bf16", CUDA_R_16BF, CUDA_R_16BF, CUDA_R_16BF, CUDA_R_32F, CUBLAS_COMPUTE_32F, 2, 2, 2, false, false, false, 80},
+      {"fp16", CUDA_R_16F,  CUDA_R_16F,  CUDA_R_16F,  CUDA_R_32F, CUBLAS_COMPUTE_32F, 2, 2, 2, false, false, false, 70},
+      {"int8", CUDA_R_8I,   CUDA_R_8I,   CUDA_R_32I,  CUDA_R_32I, CUBLAS_COMPUTE_32I, 1, 1, 4, false, false, false, 75},
   };
 #if defined(CUDART_VERSION) && CUDART_VERSION >= 11080
   specs.push_back(
-      {"fp8", CUDA_R_8F_E4M3, CUDA_R_8F_E4M3, CUDA_R_16BF, CUDA_R_32F, CUBLAS_COMPUTE_32F, 1, 1, 2, true, true, 89});
+      {"fp8", CUDA_R_8F_E4M3, CUDA_R_8F_E4M3, CUDA_R_16BF, CUDA_R_32F, CUBLAS_COMPUTE_32F, 1, 1, 2, true, true, false, 89});
+#endif
+#if KAZE_HAS_NVFP4_CUBLASLT
+  specs.push_back(
+      {"nvfp4", CUDA_R_4F_E2M1, CUDA_R_4F_E2M1, CUDA_R_16BF, CUDA_R_32F, CUBLAS_COMPUTE_32F, 1, 1, 2, false, false, true, 100});
 #endif
 
   int exit_code = 0;
@@ -487,7 +599,7 @@ int main(int argc, char** argv) {
       if (!sp_ptr) continue;
       used_sp = sp_ptr;
       last_res = run_gemm_shape(lt, *sp_ptr, burn_m, n, k, dA, dB, dC, dWs, ws_bytes,
-                                dScale, dFlush, dFlushSink, flush_elems, flush_grid,
+                                dScale, dSfA, dSfB, dFlush, dFlushSink, flush_elems, flush_grid,
                                 0, 0, burn_ms);
       if (last_res.ok) {
         succeeded = true;
@@ -512,7 +624,7 @@ int main(int argc, char** argv) {
       for (int m : m_list) {
         if (m > max_m) continue;
         GemmResult r = run_gemm_shape(lt, sp, m, n, k, dA, dB, dC, dWs, ws_bytes,
-                                      dScale, dFlush, dFlushSink, flush_elems, flush_grid,
+                                      dScale, dSfA, dSfB, dFlush, dFlushSink, flush_elems, flush_grid,
                                       warmup, iters, 0);
         if (r.ok) ok_rows.push_back(r);
       }
@@ -534,6 +646,8 @@ int main(int argc, char** argv) {
   CUDA_CHECK(cudaFree(dScale));
   CUDA_CHECK(cudaFree(dFlushSink));
   CUDA_CHECK(cudaFree(dFlush));
+  CUDA_CHECK(cudaFree(dSfB));
+  CUDA_CHECK(cudaFree(dSfA));
   CUDA_CHECK(cudaFree(dWs));
   CUDA_CHECK(cudaFree(dC));
   CUDA_CHECK(cudaFree(dB));

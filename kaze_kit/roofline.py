@@ -26,6 +26,21 @@ MODAL_CLOSE_THRESHOLDS: dict[str, float] = {
     "small_m_tc": 0.85,
     "constrained": 0.85,
     "dram_joint": 0.90,
+    "uma_joint": 0.90,
+}
+
+_GEMM_DTYPE_ALIASES: dict[str, str] = {
+    "f16": "fp16",
+    "half": "fp16",
+    "fp8e4m3": "fp8",
+    "fp8_e4m3": "fp8",
+    "fp8e5m2": "fp8",
+    "fp8_e5m2": "fp8",
+    "fp4e2m1": "nvfp4",
+    "fp4_e2m1": "nvfp4",
+    "fp4": "nvfp4",
+    "i8": "int8",
+    "s8": "int8",
 }
 
 MIN_OP_RECOVERABLE_PCT = 1.0
@@ -129,6 +144,8 @@ def load_hardware_ceilings(
             gpu["l2_bytes"] = int(dev["l2_bytes"])
         if dev.get("sm_arch"):
             gpu.setdefault("sm", str(dev["sm_arch"]))
+        if "integrated" in dev:
+            gpu["integrated"] = bool(dev["integrated"])
         if ma.get("gather_vram_effective_gbps"):
             gpu["random_gather_gbps"] = float(ma["gather_vram_effective_gbps"])
         if ma.get("graph_node_overhead_us") is not None:
@@ -177,7 +194,8 @@ def _lookup_gemm_tflops(gpu: dict[str, Any], spec: dict[str, Any]) -> tuple[floa
         val = float(spec["calibrated_tflops"])
         return (val if val > 0 else None), (val <= 0)
     gemm_sol = gpu.get("gemm_sol_tflops", {})
-    dtype = str(spec.get("dtype", "bf16")).lower()
+    raw_dtype = str(spec.get("dtype", "bf16")).lower().strip()
+    dtype = _GEMM_DTYPE_ALIASES.get(raw_dtype, raw_dtype)
     pts = gemm_sol.get(dtype, {}).get("gemm", []) if isinstance(gemm_sol, dict) else []
     if pts:
         ordered = sorted((float(p["m"]), float(p["tflops"])) for p in pts if "m" in p and "tflops" in p and float(p["tflops"]) > 0)
@@ -241,8 +259,11 @@ def _compute_op_floor_ms(spec: dict[str, Any], machine: dict[str, Any]) -> tuple
     pcie_bytes = float(spec.get("pcie_bytes", 0.0) or 0.0)
     cpu_bytes = float(spec.get("cpu_dram_bytes", 0.0) or 0.0)
     nvme_bytes = float(spec.get("nvme_bytes", 0.0) or 0.0)
+    nvme_write_bytes = float(spec.get("nvme_write_bytes", 0.0) or 0.0)
     flops = float(spec.get("flops", 0.0) or 0.0)
     declared_engine = str(spec.get("engine", "")).lower().strip()
+    is_uma = bool(gpu.get("integrated", False))
+    is_uma_fold = bool(spec.get("uma_fold", False))
 
     if spec.get("is_fusable_glue") or str(spec.get("modality", "")) == "fuse_only":
         bw = _interp_vram_bw_gbps(machine, bytes_r / tot_vram if tot_vram > 0 else 1.0)
@@ -250,8 +271,12 @@ def _compute_op_floor_ms(spec: dict[str, Any], machine: dict[str, Any]) -> tuple
 
     modality = str(spec.get("modality", "streaming"))
     is_pure_non_gpu = (
-        tot_vram == 0.0
-        and (cpu_bytes > 0.0 or pcie_bytes > 0.0 or nvme_bytes > 0.0 or declared_engine in ("cpu", "cpu_dram", "pcie", "nvme"))
+        declared_engine in ("cpu", "cpu_dram", "pcie", "nvme")
+        or (
+            tot_vram == 0.0
+            and declared_engine not in ("gpu_vram", "gpu_compute")
+            and (cpu_bytes > 0.0 or pcie_bytes > 0.0 or nvme_bytes > 0.0 or nvme_write_bytes > 0.0)
+        )
     )
 
     candidates: list[tuple[float, str]] = []
@@ -289,33 +314,60 @@ def _compute_op_floor_ms(spec: dict[str, Any], machine: dict[str, Any]) -> tuple
         if flops > 0 and not needs_cal:
             candidates.append((t_comp + launch_ms, "gpu_compute"))
 
-    # 2. PCIe & CPU DRAM (solo bandwidth when alone; overlap bandwidth ONLY when concurrent!)
-    joint_dram = (pcie_bytes > 0.0) and (cpu_bytes > 0.0)
-    if pcie_bytes > 0:
-        if joint_dram:
-            pcie_bw = float(pcie.get("h2d_overlap_gbps", pcie.get("h2d_solo_gbps", 25.0)) or 0.0)
+    # 2. Host DRAM / PCIe / Unified Memory (UMA) contention
+    if is_uma:
+        # Integrated UMA SoC (e.g. unified LPDDR5X): GPU and CPU share one memory controller.
+        uma_bw = float(
+            gpu.get("vram_read_gbps")
+            or host.get("dram_gpu_local_gbps")
+            or host.get("dram_gbps")
+            or 200.0
+        )
+        uma_copy_bytes = 0.0 if is_uma_fold else (2.0 * pcie_bytes)
+        if uma_copy_bytes > 0.0:
+            candidates.append((_safe_div_ms(uma_copy_bytes, uma_bw), "uma_copy"))
+        if cpu_bytes > 0.0:
+            cpu_bw = float(host.get("dram_gpu_local_gbps", host.get("dram_gbps", uma_bw)) or uma_bw)
+            candidates.append((_safe_div_ms(cpu_bytes, cpu_bw), "cpu_dram"))
+        gpu_uma_bytes = tot_vram if (not is_pure_non_gpu and not spec.get("l2_resident")) else 0.0
+        active_uma_streams = sum(1 for b in (gpu_uma_bytes, cpu_bytes, uma_copy_bytes) if b > 0.0)
+        if active_uma_streams >= 2:
+            candidates.append((_safe_div_ms(gpu_uma_bytes + cpu_bytes + uma_copy_bytes, uma_bw), "uma_joint"))
+    else:
+        # Discrete GPU: solo bandwidth when alone; overlap + GPU-local DRAM ceiling when concurrent!
+        numa_mode = str(spec.get("numa", "")).lower().strip()
+        if numa_mode == "numa_tp":
+            dram_ceiling_bw = float(host.get("dram_gbps", host.get("dram_gpu_local_gbps", 80.0)) or 0.0)
         else:
-            pcie_bw = float(pcie.get("h2d_solo_gbps", pcie.get("h2d_overlap_gbps", 25.0)) or 0.0)
-        candidates.append((_safe_div_ms(pcie_bytes, pcie_bw), "pcie"))
+            dram_ceiling_bw = float(host.get("dram_gpu_local_gbps", host.get("dram_gbps", 80.0)) or 0.0)
 
-    if cpu_bytes > 0:
+        joint_dram = (pcie_bytes > 0.0) and (cpu_bytes > 0.0)
+        if pcie_bytes > 0:
+            if joint_dram:
+                pcie_bw = float(pcie.get("h2d_overlap_gbps", pcie.get("h2d_solo_gbps", 25.0)) or 0.0)
+            else:
+                pcie_bw = float(pcie.get("h2d_solo_gbps", pcie.get("h2d_overlap_gbps", 25.0)) or 0.0)
+            candidates.append((_safe_div_ms(pcie_bytes, pcie_bw), "pcie"))
+
+        if cpu_bytes > 0:
+            if joint_dram:
+                cpu_bw = float(host.get("cpu_overlap_gbps", dram_ceiling_bw) or 0.0)
+            else:
+                cpu_bw = float(dram_ceiling_bw or host.get("cpu_overlap_gbps", 80.0) or 0.0)
+            candidates.append((_safe_div_ms(cpu_bytes, cpu_bw), "cpu_dram"))
+
         if joint_dram:
-            cpu_bw = float(host.get("cpu_overlap_gbps", host.get("dram_gbps", 80.0)) or 0.0)
-        else:
-            cpu_bw = float(host.get("dram_gbps", host.get("cpu_overlap_gbps", 80.0)) or 0.0)
-        candidates.append((_safe_div_ms(cpu_bytes, cpu_bw), "cpu_dram"))
+            candidates.append((_safe_div_ms(pcie_bytes + cpu_bytes, dram_ceiling_bw), "dram_joint"))
 
-    if joint_dram:
-        dram_total_bw = float(host.get("dram_gbps", 80.0) or 0.0)
-        candidates.append((_safe_div_ms(pcie_bytes + cpu_bytes, dram_total_bw), "dram_joint"))
-
-    # 3. NVMe (apply `random_4k` constrained regime strictly when NVMe is active & wins!)
-    if nvme_bytes > 0:
+    # 3. NVMe (read + optional write; apply `random_4k` constrained regime strictly when active & wins!)
+    if nvme_bytes > 0 or nvme_write_bytes > 0:
         if spec.get("nvme_access") == "random_4k":
-            nvme_bw = float(nvme.get("random_4k_gbps", 0.6) or 0.0)
+            nvme_r_bw = float(nvme.get("random_4k_gbps", 0.6) or 0.0)
         else:
-            nvme_bw = float(nvme.get("seq_read_gbps", 5.0) or 0.0)
-        candidates.append((_safe_div_ms(nvme_bytes, nvme_bw), "nvme"))
+            nvme_r_bw = float(nvme.get("seq_read_gbps", 5.0) or 0.0)
+        nvme_w_bw = float(nvme.get("seq_write_gbps", nvme_r_bw or 3.0) or 0.0)
+        t_nvme = _safe_div_ms(nvme_bytes, nvme_r_bw) + _safe_div_ms(nvme_write_bytes, nvme_w_bw)
+        candidates.append((t_nvme, "nvme"))
 
     if not candidates:
         return 0.0, modality, "gpu_compute" if needs_cal else "gpu_vram", needs_cal
@@ -323,9 +375,28 @@ def _compute_op_floor_ms(spec: dict[str, Any], machine: dict[str, Any]) -> tuple
     floor_ms, engine = max(candidates, key=lambda x: x[0])
     if engine == "dram_joint":
         modality = "dram_joint"
+    elif engine == "uma_joint":
+        modality = "uma_joint"
     elif engine == "nvme" and spec.get("nvme_access") == "random_4k":
         modality = "constrained"
     return floor_ms, modality, engine, needs_cal
+
+
+def _resolve_spec_for_measured_name(
+    measured_name: str,
+    spec_map: dict[str, dict[str, Any]],
+    symbol_index: dict[str, str],
+) -> tuple[str, dict[str, Any]] | None:
+    if measured_name in spec_map:
+        return measured_name, spec_map[measured_name]
+    if measured_name in symbol_index:
+        canonical = symbol_index[measured_name]
+        return canonical, spec_map[canonical]
+    # Match unmangled prefix (e.g. `void my_kernel<bf16>(...)` matching `kernel_symbols: ["my_kernel"]`).
+    for sym, canonical in symbol_index.items():
+        if sym and (measured_name.startswith(sym + "(") or measured_name.startswith(sym + "<") or f" {sym}(" in measured_name or f" {sym}<" in measured_name):
+            return canonical, spec_map[canonical]
+    return None
 
 
 def analyze_roofline(
@@ -333,29 +404,68 @@ def analyze_roofline(
     op_specs: list[dict[str, Any]] | dict[str, Any],
     measured_ops_ms: dict[str, float],
     step_wall_ms: float | None = None,
+    gpu_union_active_ms: float | None = None,
 ) -> dict[str, Any]:
     """Produce unified multi-engine + 4-modal SOL & Amdahl priority table."""
+    machine_norm = _normalize_machine_bandwidths(machine)
     total_measured = sum(max(0.0, float(v)) for v in measured_ops_ms.values())
     denom_ms = float(step_wall_ms) if (step_wall_ms and step_wall_ms > 0) else max(total_measured, 1e-9)
+    active_ref_ms = (
+        float(gpu_union_active_ms)
+        if (gpu_union_active_ms is not None and float(gpu_union_active_ms) > 0)
+        else total_measured
+    )
     multi_engine_overlap = bool(step_wall_ms and step_wall_ms > 0 and total_measured > denom_ms * 1.01)
-    sync_bubble_ms = max(0.0, denom_ms - total_measured) if step_wall_ms else 0.0
+    sync_bubble_ms = max(0.0, denom_ms - active_ref_ms) if step_wall_ms else 0.0
     sync_bubble_pct = (sync_bubble_ms / denom_ms) * 100.0 if denom_ms > 0 else 0.0
 
     spec_map = _normalize_op_specs(op_specs)
-    assessments: list[OpAssessment] = []
-    missing_specs: list[str] = []
-    uncalibrated_ops: list[str] = []
+    symbol_index: dict[str, str] = {}
+    for canonical, spec in spec_map.items():
+        syms = spec.get("kernel_symbols")
+        if isinstance(syms, list):
+            for s in syms:
+                if isinstance(s, str) and s.strip():
+                    symbol_index.setdefault(s.strip(), canonical)
+        single_k = spec.get("kernel")
+        if isinstance(single_k, str) and single_k.strip():
+            symbol_index.setdefault(single_k.strip(), canonical)
 
+    # Aggregate measured durations by canonical op spec name (handling multiple kernel symbols per op).
+    aggregated_ms: dict[str, float] = {}
+    missing_specs: list[str] = []
     for name, raw_ms in measured_ops_ms.items():
         actual_ms = float(raw_ms)
         if actual_ms <= 0:
             continue
-        spec = spec_map.get(name)
-        if spec is None:
+        resolved = _resolve_spec_for_measured_name(name, spec_map, symbol_index)
+        if resolved is None:
             missing_specs.append(name)
             continue
-        floor_ms, modality, engine, needs_cal = _compute_op_floor_ms(spec, machine)
+        canonical, _ = resolved
+        aggregated_ms[canonical] = aggregated_ms.get(canonical, 0.0) + actual_ms
+
+    assessments: list[OpAssessment] = []
+    uncalibrated_ops: list[str] = []
+    step_gpu_uma_bytes = 0.0
+    step_cpu_bytes = 0.0
+    step_pcie_bytes = 0.0
+    step_uma_copy_bytes = 0.0
+
+    for name, actual_ms in aggregated_ms.items():
+        spec = spec_map[name]
+        floor_ms, modality, engine, needs_cal = _compute_op_floor_ms(spec, machine_norm)
         share_pct = (actual_ms / denom_ms) * 100.0
+
+        br, bw = _spec_vram_bytes(spec)
+        if not spec.get("l2_resident"):
+            step_gpu_uma_bytes += br + bw
+        p_b = float(spec.get("pcie_bytes", 0.0) or 0.0)
+        c_b = float(spec.get("cpu_dram_bytes", 0.0) or 0.0)
+        step_pcie_bytes += p_b
+        step_cpu_bytes += c_b
+        if not bool(spec.get("uma_fold", False)):
+            step_uma_copy_bytes += 2.0 * p_b
 
         if needs_cal:
             uncalibrated_ops.append(name)
@@ -394,7 +504,9 @@ def analyze_roofline(
                 action = f"Recoverable E2E gain {rec_pct:.2f}% (gap {gap_ms:.3f} ms) small standalone; fuse or batch."
             else:
                 verdict = f"OPEN:{engine.upper()}"
-                if engine in ("dram_joint", "pcie", "nvme"):
+                if engine in ("uma_joint", "uma_copy"):
+                    action = "UMA Tier A: enable `uma_fold: true`, cut unified RAM bytes, or keep work on GPU."
+                elif engine in ("dram_joint", "pcie", "nvme"):
                     action = "Macro Tier A: reduce host bytes / promote to RAM / rebalance offload."
                 elif engine == "cpu_dram":
                     action = "Run static-audit --cpu-so, then tune SIMD / NUMA tiling."
@@ -415,6 +527,23 @@ def analyze_roofline(
                 action=action,
             )
         )
+
+    gpu_meta = machine_norm.get("gpu", {})
+    host_meta = machine_norm.get("host", {})
+    is_uma_host = bool(gpu_meta.get("integrated", False))
+    step_uma_joint_floor_ms = 0.0
+    step_dram_joint_floor_ms = 0.0
+    if is_uma_host:
+        uma_bw = float(
+            gpu_meta.get("vram_read_gbps")
+            or host_meta.get("dram_gpu_local_gbps")
+            or host_meta.get("dram_gbps")
+            or 0.0
+        )
+        step_uma_joint_floor_ms = _safe_div_ms(step_gpu_uma_bytes + step_cpu_bytes + step_uma_copy_bytes, uma_bw)
+    elif step_pcie_bytes > 0.0 and step_cpu_bytes > 0.0:
+        dram_local_bw = float(host_meta.get("dram_gpu_local_gbps", host_meta.get("dram_gbps", 0.0)) or 0.0)
+        step_dram_joint_floor_ms = _safe_div_ms(step_pcie_bytes + step_cpu_bytes, dram_local_bw)
 
     assessments.sort(key=lambda a: (a.recoverable_e2e_pct, a.share_pct), reverse=True)
     open_ops = [a for a in assessments if a.verdict.startswith("OPEN:")]
@@ -455,7 +584,10 @@ def analyze_roofline(
         "converged": converged,
         "solo_first_required": solo_first,
         "multi_engine_overlap_detected": multi_engine_overlap,
+        "integrated_uma": is_uma_host,
         "step_wall_ms": round(denom_ms, 4),
+        "step_uma_joint_floor_ms": round(step_uma_joint_floor_ms, 4),
+        "step_dram_joint_floor_ms": round(step_dram_joint_floor_ms, 4),
         "sync_bubble_ms": round(sync_bubble_ms, 4),
         "sync_bubble_pct": round(sync_bubble_pct, 2),
         "total_recoverable_e2e_pct": total_recoverable_pct,
@@ -474,6 +606,12 @@ def render_roofline_markdown(report: dict[str, Any]) -> str:
         f"- **Step Wall Time**: `{report['step_wall_ms']:.4f} ms` (sync bubble `{report['sync_bubble_ms']:.4f} ms` / `{report['sync_bubble_pct']:.2f}%`)",
         f"- **Total Recoverable E2E Gain**: **`{report['total_recoverable_e2e_pct']:.2f}%`** (converge threshold `< {STAGE_CONVERGE_RECOVERABLE_PCT:.1f}%`)",
         f"- **Solo-First Required**: `{report['solo_first_required']}`",
+    ]
+    if report.get("step_uma_joint_floor_ms", 0.0) > 0:
+        lines.append(f"- **Step Unified UMA Floor**: `{report['step_uma_joint_floor_ms']:.4f} ms`")
+    if report.get("step_dram_joint_floor_ms", 0.0) > 0:
+        lines.append(f"- **Step Shared DRAM Joint Floor**: `{report['step_dram_joint_floor_ms']:.4f} ms`")
+    lines += [
         "",
         "| Op | Modality | Engine | Actual (ms) | Floor (ms) | %SOL | Share | Recoverable E2E | Verdict |",
         "| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | --- |",

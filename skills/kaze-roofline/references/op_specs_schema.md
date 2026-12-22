@@ -55,9 +55,13 @@ or a dict mapping `op_name -> spec`:
 | `calibrated_tflops` | — | Optional explicit TFLOPS override for custom quantized GEMM shapes |
 | `access_pattern` | — | Set `"random_gather"` under `constrained` to price against `gather_vram_effective_gbps` |
 | `max_parallelism` | — | Active CTA/head parallelism `< sm_count` for occupancy-capped scaling |
-| `pcie_bytes` | — | Host-to-device DMA/UVA bytes (`kaze-edge`) |
-| `cpu_dram_bytes` | — | Host DRAM bytes streamed by `cpu_cabi` workers (`kaze-edge`) |
+| `pcie_bytes` | — | Host-to-device DMA/UVA bytes (`kaze-edge`); priced as `2x` unified bus copy on UMA unless `uma_fold: true` |
+| `uma_fold` | — | Set `true` for zero-copy UMA-folded arenas (`kaze-edge` on `integrated: true` SoCs) so `pcie_bytes` is skipped |
+| `cpu_dram_bytes` | — | Host DRAM bytes streamed by `cpu_cabi` workers (`kaze-edge`; uses `dram_gpu_local_gbps` unless `numa: "numa_tp"`) |
+| `numa` | — | Optional NUMA placement mode (`"gpu_local"` default vs `"numa_tp"` for all-NUMA DRAM ceiling) |
 | `nvme_bytes` | — | NVMe `O_DIRECT` bytes read (`nvme_access: "sequential" | "random_4k"`) |
+| `nvme_write_bytes` | — | Optional NVMe `O_DIRECT` bytes written (priced against `nvme.seq_write_gbps`) |
+| `kernel_symbols` | `kernel` | Optional list of CUDA/CPU kernel symbol names mapped to this op when piping `profile nsys` `top_kernels` directly |
 | `is_fusable_glue` | — | Marks standalone glue ops (`FUSE-ONLY`; reported under `fusable_glue_share_pct`) |
 | `graph` | — | `true` (default, uses `graph_node_overhead_us`) or `false` (eager launch, uses `launch_overhead_us`) |
 | `num_launches` | — | Integer multiplier (`>= 1`, default `1`) when one spec aggregates multiple per-layer launches |

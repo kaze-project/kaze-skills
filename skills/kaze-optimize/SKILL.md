@@ -67,7 +67,8 @@ BOTH `kaze-core` and `kaze-edge` before tuning micro-kernels:
 Consult `kaze-roofline` and [references/dispatch_and_concurrency.md](./references/dispatch_and_concurrency.md):
 
 1. **Dynamic Concurrency Law** (enforced by `kaze-kit campaign prepare-lane`):
-   - **Single GPU (`G = 1`), `#1 op > 50%` OR `T_land > 10m`**: Strict **Solo-First (1 GPU)**.
+   - **Single GPU (`G = 1`), `#1 op >= 30%` OR `T_land > 4m`**: Strict **Solo-First (1 GPU)**
+     (and `#1 op > 50%` also flags `SOLO_FIRST_DOMINANT_OP` in `kaze-kit roofline`).
      Hide GPU idle time via **Async Background Land (`kaze-kit campaign land --bg`)**:
      while Commit $k$ runs G3–G4 in scratch `land_tmp/`, read NCU reports and draft
      Hypothesis $k+1$ read-only; apply edits once `land` finishes.

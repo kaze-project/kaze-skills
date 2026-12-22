@@ -119,6 +119,34 @@ static double median(std::vector<double> v) {
   return v[v.size() / 2];
 }
 
+static size_t read_linux_mem_available_bytes() {
+#ifdef __linux__
+  FILE* f = fopen("/proc/meminfo", "r");
+  if (!f) return 0;
+  char line[256];
+  size_t avail = 0;
+  while (fgets(line, sizeof(line), f)) {
+    unsigned long long kib = 0;
+    if (sscanf(line, "MemAvailable: %llu kB", &kib) == 1) {
+      avail = (size_t)kib * 1024ULL;
+      break;
+    }
+  }
+  fclose(f);
+  return avail;
+#else
+  return 0;
+#endif
+}
+
+static size_t effective_free_gpu_bytes(const cudaDeviceProp& prop, size_t free_mem, size_t total_mem) {
+  if (!prop.integrated) return free_mem;
+  size_t avail = read_linux_mem_available_bytes();
+  if (avail == 0) return free_mem;
+  size_t uma_safe = std::min(total_mem, (avail / 4) * 3);
+  return std::max(free_mem, uma_safe);
+}
+
 int main(int argc, char** argv) {
   int device = 0;
   int burn_ms = 0;
@@ -222,7 +250,9 @@ int main(int argc, char** argv) {
   }
   size_t free_mem = 0, total_mem = 0;
   CUDA_CHECK(cudaMemGetInfo(&free_mem, &total_mem));
-  while (cold_bytes > free_mem / 4 && cold_bytes > (16ULL << 20)) {
+  size_t eff_free = effective_free_gpu_bytes(prop, free_mem, total_mem);
+  size_t budget_base = prop.integrated ? std::min<size_t>(eff_free, 2ULL << 30) : eff_free;
+  while (cold_bytes > budget_base / 4 && cold_bytes > (16ULL << 20)) {
     cold_bytes >>= 1;
   }
   if (warm_bytes > cold_bytes) warm_bytes = cold_bytes;
@@ -231,8 +261,12 @@ int main(int argc, char** argv) {
   uint32_t* d_sink = nullptr;
   uint4* d_flush = nullptr;
   uint4* d_flush_sink = nullptr;
-  size_t flush_bytes = std::min<size_t>(std::max<size_t>(128ULL << 20, l2_bytes * 8), free_mem / 4);
+  size_t flush_bytes = std::min<size_t>(std::max<size_t>(128ULL << 20, l2_bytes * 8), budget_base / 4);
   flush_bytes = (flush_bytes / sizeof(uint4)) * sizeof(uint4);
+  if (flush_bytes < sizeof(uint4)) {
+    fprintf(stderr, "Insufficient free GPU memory for microarch_bench (eff_free=%zu B)\n", eff_free);
+    return 1;
+  }
   int grid = prop.multiProcessorCount * 16;
   int block = 256;
   int gather_iters = 512;

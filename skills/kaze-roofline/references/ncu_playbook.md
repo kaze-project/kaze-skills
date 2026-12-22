@@ -13,9 +13,10 @@
 - **Export machine-readable CSV/JSON** for `kaze-kit profile ncu-compare`:
   ```bash
   kaze-kit lock --gpu 0 -- ncu --csv --log-file .kaze/roofline/profiles/cand.csv \
-    --metrics gpu__time_duration.sum,dram__throughput.avg.pct_of_peak_sustained_elapsed,sm__throughput.avg.pct_of_peak_sustained_elapsed,smsp__warp_issue_stalled_long_scoreboard_per_warp_active.pct,smsp__warp_issue_stalled_wait_per_warp_active.pct,smsp__warp_issue_stalled_mio_throttle_per_warp_active.pct,smsp__warp_issue_stalled_barrier_per_warp_active.pct,l1tex__t_sector_hit_rate.pct,lts__t_sector_hit_rate.pct \
+    --metrics gpu__time_duration.sum,dram__throughput.avg.pct_of_peak_sustained_elapsed,gpu__compute_memory_throughput.avg.pct_of_peak_sustained_elapsed,sm__throughput.avg.pct_of_peak_sustained_elapsed,smsp__warp_issue_stalled_long_scoreboard_per_warp_active.pct,smsp__warp_issue_stalled_wait_per_warp_active.pct,smsp__warp_issue_stalled_mio_throttle_per_warp_active.pct,smsp__warp_issue_stalled_barrier_per_warp_active.pct,l1tex__t_sector_hit_rate.pct,lts__t_sector_hit_rate.pct \
     -k regex:<kernel_regex> -c 2 --launch-skip 1 <cmd>
   ```
+  *(On integrated UMA SoCs where `dram__throughput` is unavailable, `kaze-kit profile ncu-compare` automatically falls back to `gpu__compute_memory_throughput.avg.pct_of_peak_sustained_elapsed`.)*
 - For **per-line source stall hotspots**, compile with `-lineinfo` (default in
   `kernels.toml`), capture `--set full --import-source yes -o cand.ncu-rep`,
   export source counters (`ncu -i cand.ncu-rep --page source --csv > cand_source.csv`),

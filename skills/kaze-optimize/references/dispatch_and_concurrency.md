@@ -13,7 +13,7 @@ triggering 200K–400K uncached input cache-bust avalanches on every wakeup.
 
 | Regime | Allowed Lanes | Rule |
 | --- | --- | --- |
-| **`G = 1` · Macro / `#1 op > 50%` / `T_land > 10m`** | **`1` GPU** (+ max `1` pure-CPU) | Strict **Solo-First**. Use **`kaze-kit campaign land --bg`** to overlap GPU G3–G4 landing with read-only planning of Hypothesis $k+1$. |
+| **`G = 1` · Macro / `#1 op >= 30%` / `T_land > 4m`** | **`1` GPU** (+ max `1` pure-CPU) | Strict **Solo-First** (`kaze-kit campaign prepare-lane` enforces `top_op_share >= 30%` or `median_land_min > 4m`; `roofline` flags `#1 op > 50%` as `SOLO_FIRST_DOMINANT_OP`). Use **`kaze-kit campaign land --bg`** to overlap GPU G3–G4 landing with read-only planning of Hypothesis $k+1$. |
 | **`G = 1` · Disjoint Micro (`< 30%` each) & `T_land <= 4m`** | **Max `2` GPU + `1` pure-CPU** | Each lane runs in its own `prepare-lane` shared clone with `kaze-kit lock --peek`. Lock wait stays `< 3m < Cache TTL`. |
 | **`G >= 2` (Multi-GPU)** | **Up to `G` GPU lanes** | Pin each lane to a distinct physical GPU (`G-1` worker GPUs + `1` dedicated land GPU, or `G` shared when `T_land <= 3m`). |
 

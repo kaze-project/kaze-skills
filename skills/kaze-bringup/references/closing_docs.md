@@ -26,7 +26,7 @@ only lightweight verified receipts under `results/`.
    `Lock Wait %`, `Reject Land Time %`, `Cache-Bust Tax %`, `Compaction Count`,
    `P99 Turn Output/Latency`). Pass `--web-export` to emit web-visualization JSON.
    Default harness transcript locations for `--transcript`:
-   - Antigravity: `~/.gemini/antigravity/brain/<conversation-id>/.system_generated/logs/transcript.jsonl`
+   - Antigravity: `~/.gemini/antigravity/brain/<conversation-id>/.system_generated/logs/transcript.jsonl` (or `~/.gemini/antigravity-cli/brain/<conversation-id>/.system_generated/logs/transcript.jsonl` for CLI)
    - Claude Code: `~/.claude/projects/<project-slug>/<session-id>.jsonl`
    - Codex CLI: `~/.codex/sessions/<year>/<month>/<day>/rollout-*.jsonl`
 4. *(Explore only)* **`pareto.md`**: Multi-dimensional trade-off matrix

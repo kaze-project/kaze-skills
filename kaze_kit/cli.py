@@ -87,21 +87,22 @@ def _req_repo_path(repo: Path, p: Path) -> Path:
     return resolved
 
 
-def _extract_measured_ops(meas_raw: Any) -> tuple[dict[str, float], float | None]:
-    """Accept `{op: ms}`, `{step_wall_ms, ops: {op: ms}}`, OR `profile nsys` `{step_wall_ms, top_kernels: [...]}`."""
+def _extract_measured_ops(meas_raw: Any) -> tuple[dict[str, float], float | None, float | None]:
+    """Accept `{op: ms}`, `{step_wall_ms, ops: {op: ms}}`, OR `profile nsys` `{step_wall_ms, gpu_union_active_ms, top_kernels: [...]}`."""
     if isinstance(meas_raw, dict):
         step_wall = meas_raw.get("step_wall_ms")
+        gpu_union = meas_raw.get("gpu_union_active_ms")
         if "ops" in meas_raw and isinstance(meas_raw["ops"], dict):
-            return meas_raw["ops"], step_wall
+            return meas_raw["ops"], step_wall, gpu_union
         if "top_kernels" in meas_raw and isinstance(meas_raw["top_kernels"], list):
             ops = {
                 str(k["kernel"]): float(k["per_step_ms"])
                 for k in meas_raw["top_kernels"]
                 if isinstance(k, dict) and "kernel" in k and "per_step_ms" in k
             }
-            return ops, step_wall
-        return {str(k): float(v) for k, v in meas_raw.items() if isinstance(v, (int, float))}, None
-    return {}, None
+            return ops, step_wall, gpu_union
+        return {str(k): float(v) for k, v in meas_raw.items() if isinstance(v, (int, float))}, None, None
+    return {}, None, None
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -154,10 +155,17 @@ def build_parser() -> argparse.ArgumentParser:
     ga.add_argument("--kernels", type=Path, required=True)
     ga.add_argument("--weights", type=Path, action="append", required=True)
     ga.add_argument("--out", type=Path, default=None)
+    ga.add_argument("--meta-out", type=Path, default=None, help="Optional provenance JSON output (e.g. results/baseline/anchor.meta.json)")
     ga.add_argument("--gpu", default="0")
     ga.add_argument("--questions", type=Path, default=None)
     ga.add_argument("--capacity", type=int, default=None)
     ga.add_argument("--logits-buffer", default=None)
+    ga.add_argument("--steps", type=int, default=None)
+    ga.add_argument("--prompt", default=None)
+    ga.add_argument("--tokens", default=None)
+    ga.add_argument("--decode-tokens", default=None)
+    ga.add_argument("--tokenizer", type=Path, default=None)
+    ga.add_argument("--seed", type=int, default=None)
 
     g2 = g_sub.add_parser("g2", help="G2: test span + fast logits check against golden anchor")
     g2.add_argument("--repo", type=Path, default=Path("."))
@@ -172,6 +180,9 @@ def build_parser() -> argparse.ArgumentParser:
     g2.add_argument("--kl", type=float, default=None)
     g2.add_argument("--median-kl", type=float, default=None)
     g2.add_argument("--max-regret-1", type=int, default=None)
+    g2.add_argument("--rows", type=int, default=None)
+    g2.add_argument("--capacity", type=int, default=None)
+    g2.add_argument("--logits-buffer", default=None)
     g2.add_argument("--logits-first", action="store_true", help="Run fast anchor logits check before span diff")
     g2.add_argument("--skip-span", action="store_true", help="Skip span diff (e.g. macro graph-topology refactor)")
 
@@ -244,6 +255,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp_nsys.add_argument("--api-csv", type=Path, default=None)
     sp_nsys.add_argument("--step-wall-ms", type=float, default=0.0)
     sp_nsys.add_argument("--steps", type=int, default=1)
+    sp_nsys.add_argument("--top-k", type=int, default=10, help="Number of top kernels/sync API rows to include (default: 10)")
 
     # campaign
     sp_camp = sub.add_parser("campaign", help="Runner-agnostic optimization campaign state & Trusted-Main land")
@@ -276,6 +288,7 @@ def build_parser() -> argparse.ArgumentParser:
     c_pl.add_argument("--lane", required=True)
     c_pl.add_argument("--engine", choices=("gpu", "cpu"), default="gpu")
     c_pl.add_argument("--own", action="append", default=[])
+    c_pl.add_argument("--brief", default="", help="Optional markdown brief written into lanes/<lane>/brief.md")
     c_pl.add_argument("--top-op-share", type=float, default=0.0)
     c_pl.add_argument("--force", action="store_true")
     c_pl.add_argument("--run-id", default=None)
@@ -445,6 +458,13 @@ def main(argv: Sequence[str] | None = None) -> int:
                 questions=_resolve_repo_path(repo_root, args.questions),
                 capacity=args.capacity,
                 logits_buffer=args.logits_buffer,
+                steps=args.steps,
+                prompt=args.prompt,
+                tokens=args.tokens,
+                decode_tokens=args.decode_tokens,
+                tokenizer=_resolve_repo_path(repo_root, args.tokenizer),
+                seed=args.seed,
+                meta_out=_resolve_repo_path(repo_root, args.meta_out),
             )
         elif args.gate_cmd == "g2":
             if not args.skip_span and (args.ref_manifest is None or args.ref_kernels is None):
@@ -466,6 +486,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                 kl_limit=args.kl,
                 median_kl_limit=args.median_kl,
                 max_regret_1=args.max_regret_1,
+                rows=args.rows,
+                capacity=args.capacity,
+                logits_buffer=args.logits_buffer,
                 logits_first=args.logits_first,
                 skip_span=args.skip_span,
             )
@@ -512,8 +535,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         specs_raw = json.loads(args.op_specs.read_text(encoding="utf-8"))
         specs = specs_raw.get("ops", specs_raw) if isinstance(specs_raw, dict) else specs_raw
         meas_raw = json.loads(args.measured.read_text(encoding="utf-8"))
-        measured_ops, step_wall = _extract_measured_ops(meas_raw)
-        report = analyze_roofline(machine, specs, measured_ops, step_wall_ms=step_wall)
+        measured_ops, step_wall, gpu_union_active = _extract_measured_ops(meas_raw)
+        report = analyze_roofline(
+            machine,
+            specs,
+            measured_ops,
+            step_wall_ms=step_wall,
+            gpu_union_active_ms=gpu_union_active,
+        )
         if args.out_dir:
             write_roofline_outputs(args.out_dir, report)
         _emit(render_roofline_markdown(report) if args.markdown else report, as_json=not args.markdown)
@@ -560,7 +589,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 stats = json.loads(args.stats_json.read_text(encoding="utf-8"))
                 _emit(summarize_nsys_stats(stats))
             elif args.rep:
-                _emit(summarize_nsys_rep_file(args.rep, step_wall_ms=args.step_wall_ms, steps=args.steps))
+                _emit(summarize_nsys_rep_file(args.rep, step_wall_ms=args.step_wall_ms, steps=args.steps, top_k=args.top_k))
             elif args.kernel_csv or args.mem_csv or args.api_csv:
                 _emit(
                     parse_nsys_csv_summary(
@@ -569,6 +598,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                         api_csv=args.api_csv.read_text(encoding="utf-8", errors="replace") if args.api_csv else "",
                         step_wall_ms=args.step_wall_ms,
                         steps=args.steps,
+                        top_k=args.top_k,
                     )
                 )
             else:
@@ -606,6 +636,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     args.lane,
                     engine=args.engine,
                     owned_files=args.own,
+                    brief_text=args.brief,
                     top_op_share_pct=args.top_op_share,
                     force=args.force,
                     run_id=args.run_id,

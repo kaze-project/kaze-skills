@@ -89,7 +89,8 @@ zero-JIT baseline on `main`, ready for `kaze-optimize` and `kaze-explore`.
    heterogeneous batches, and prefill/decode op-mix regimes with dual max-context
    + max-concurrency guards).
 2. Pass **G0** (`kaze-kit gate g0`), **G1** (`kaze-kit gate g1`),
-   3-second coherent `run` smoke, and built-in **L1 Invariants (I1–I5)**:
+   3-second coherent `run` smoke, and built-in **L1 Invariants (I1–I5)** (pass
+   `--machine .kaze/machine.toml` on `kaze-edge`):
    ```bash
    kaze-kit lock --gpu 0 -- <bin> test invariants --manifest <manifest> --kernels artifacts/kernels/<target> --weights <w> --json
    ```
@@ -104,9 +105,10 @@ zero-JIT baseline on `main`, ready for `kaze-optimize` and `kaze-explore`.
 
 1. Record the **immutable golden logits anchor** ONCE into `.kaze/anchor/`
    (never overwrite across future Optimize/Explore spirals) and write its SHA-256
-   provenance to `results/baseline/anchor.meta.json`:
+   provenance to `results/baseline/anchor.meta.json` (pass `--questions <jsonl>`
+   when calibrating on a fixed prompt set):
    ```bash
-   kaze-kit gate record-anchor --manifest <manifest> --kernels artifacts/kernels/<target> --weights <w> --gpu 0
+   kaze-kit gate record-anchor --manifest <manifest> --kernels artifacts/kernels/<target> --weights <w> --gpu 0 --meta-out results/baseline/anchor.meta.json
    ```
 2. **Tiered L2 Evaluation** (`tests/e2e/run_eval.py`, reasoning models default
    `--num-fewshot 0`; check live progress ONLY via `--score-only`):

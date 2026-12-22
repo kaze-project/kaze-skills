@@ -236,6 +236,34 @@ static Stats measure(Fn&& fn, const uint4* flush_buf, uint4* flush_sink,
   return s;
 }
 
+static size_t read_linux_mem_available_bytes() {
+#ifdef __linux__
+  FILE* f = fopen("/proc/meminfo", "r");
+  if (!f) return 0;
+  char line[256];
+  size_t avail = 0;
+  while (fgets(line, sizeof(line), f)) {
+    unsigned long long kib = 0;
+    if (sscanf(line, "MemAvailable: %llu kB", &kib) == 1) {
+      avail = (size_t)kib * 1024ULL;
+      break;
+    }
+  }
+  fclose(f);
+  return avail;
+#else
+  return 0;
+#endif
+}
+
+static size_t effective_free_gpu_bytes(const cudaDeviceProp& prop, size_t free_mem, size_t total_mem) {
+  if (!prop.integrated) return free_mem;
+  size_t avail = read_linux_mem_available_bytes();
+  if (avail == 0) return free_mem;
+  size_t uma_safe = std::min(total_mem, (avail / 4) * 3);
+  return std::max(free_mem, uma_safe);
+}
+
 int main(int argc, char** argv) {
   int device = 0;
   int warmup = 5;
@@ -262,12 +290,22 @@ int main(int argc, char** argv) {
 
   size_t free_mem = 0, total_mem = 0;
   CUDA_CHECK(cudaMemGetInfo(&free_mem, &total_mem));
+  size_t eff_free = effective_free_gpu_bytes(prop, free_mem, total_mem);
+
+  int clock_khz = 0;
+  if (cudaDeviceGetAttribute(&clock_khz, cudaDevAttrClockRate, device) != cudaSuccess) {
+    clock_khz = 0;
+    cudaGetLastError();
+  }
 
   size_t l2_bytes = (prop.l2CacheSize > 0) ? (size_t)prop.l2CacheSize : (4ULL << 20);
   size_t flush_bytes = std::max<size_t>(128ULL << 20, l2_bytes * 8);
   size_t total_bytes = std::max<size_t>(target_mib << 20, l2_bytes * 24);
-  // Keep working set + flush safely inside free VRAM (<= 50% of free), even on 8-16 GiB GPUs.
-  size_t max_budget = free_mem / 2;
+  // Keep working set + flush safely inside free VRAM (<= 50% of effective free; capped at 2 GiB on UMA).
+  size_t max_budget = eff_free / 2;
+  if (prop.integrated) {
+    max_budget = std::min<size_t>(max_budget, 2ULL << 30);
+  }
   if (flush_bytes + total_bytes > max_budget) {
     flush_bytes = std::min(flush_bytes, max_budget / 3);
     total_bytes = max_budget - flush_bytes;
@@ -277,6 +315,13 @@ int main(int argc, char** argv) {
   size_t unit = 30 * 256;
   total_bytes = (total_bytes / unit) * unit;
   flush_bytes = (flush_bytes / 256) * 256;
+  if (total_bytes < unit || flush_bytes < sizeof(uint4)) {
+    fprintf(stderr,
+            "Insufficient free GPU memory for bw_bench (eff_free=%zu B, total_bytes=%zu B, flush_bytes=%zu B)\n",
+            eff_free, total_bytes, flush_bytes);
+    return 1;
+  }
+  bool l2_flush_valid = (flush_bytes >= l2_bytes * 2);
 
   uint4* d_buf = nullptr;
   uint4* d_flush = nullptr;
@@ -354,10 +399,12 @@ int main(int argc, char** argv) {
   printf("  \"sm_count\": %d,\n", prop.multiProcessorCount);
   printf("  \"compute_cap\": \"%d.%d\",\n", prop.major, prop.minor);
   printf("  \"integrated\": %s,\n", prop.integrated ? "true" : "false");
+  printf("  \"clock_rate_mhz\": %.1f,\n", (clock_khz > 0) ? ((double)clock_khz / 1000.0) : 0.0);
   printf("  \"memory_bus_width_bits\": %d,\n", prop.memoryBusWidth);
   printf("  \"total_vram_bytes\": %zu,\n", total_mem);
   printf("  \"l2_bytes\": %zu,\n", l2_bytes);
   printf("  \"flush_bytes\": %zu,\n", flush_bytes);
+  printf("  \"l2_flush_valid\": %s,\n", l2_flush_valid ? "true" : "false");
   printf("  \"working_bytes\": %zu,\n", total_bytes);
   printf("  \"vram_bw_by_rw\": [\n");
   printf("    {\"name\": \"0R_100W_store\", \"read_frac\": 0.00, \"p10_gbps\": %.2f, \"p50_gbps\": %.2f, \"p90_gbps\": %.2f, \"p50_ms\": %.4f},\n",

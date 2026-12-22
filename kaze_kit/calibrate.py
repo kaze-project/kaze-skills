@@ -128,6 +128,21 @@ def query_nvidia_smi(gpu: int) -> dict:
     }
 
 
+def _cuda_lib_rpath_flags(nvcc: str) -> list[str]:
+    """Return `-Xlinker,-rpath,<dir>` flags for CUDA shared libraries next to `nvcc`."""
+    nvcc_resolved = shutil.which(nvcc) or nvcc
+    nvcc_path = Path(nvcc_resolved).resolve()
+    cuda_root = nvcc_path.parent.parent
+    flags: list[str] = []
+    seen: set[Path] = set()
+    for rel in ("lib64", "targets/sbsa-linux/lib", "targets/x86_64-linux/lib", "lib"):
+        cand = cuda_root / rel
+        if cand.is_dir() and cand not in seen:
+            seen.add(cand)
+            flags.extend(["-L", str(cand), "-Xlinker", f"-rpath,{cand}"])
+    return flags
+
+
 def compile_microbench(
     nvcc: str,
     src: Path,
@@ -136,11 +151,33 @@ def compile_microbench(
     extra_flags: list[str] | None = None,
     env: dict[str, str] | None = None,
 ) -> None:
-    arch_flag = "-arch=native" if sm_arch == "native" else f"-arch={sm_arch}"
-    cmd = [nvcc, "-O3", arch_flag, str(src), *(extra_flags or []), "-o", str(out)]
-    r = run(cmd, timeout=180, env=env)
-    if r.returncode != 0:
-        raise RuntimeError(f"nvcc failed ({' '.join(cmd)}):\n{r.stderr}")
+    candidates: list[str] = [sm_arch]
+    m_sm = re.fullmatch(r"sm_(\d+)([1-9])", sm_arch)
+    if m_sm:
+        major_zero = f"sm_{m_sm.group(1)}0"
+        if major_zero not in candidates:
+            candidates.append(major_zero)
+    if "native" not in candidates:
+        candidates.append("native")
+
+    last_err = ""
+    last_cmd: list[str] = []
+    for idx, arch in enumerate(candidates):
+        arch_flag = "-arch=native" if arch == "native" else f"-arch={arch}"
+        cmd = [nvcc, "-O3", arch_flag, str(src), *(extra_flags or []), "-o", str(out)]
+        last_cmd = cmd
+        r = run(cmd, timeout=180, env=env)
+        if r.returncode == 0:
+            return
+        last_err = r.stderr
+        if idx + 1 < len(candidates) and "unsupported gpu architecture" in last_err.lower():
+            print(
+                f"warn: nvcc rejected -arch={arch} for {src.name}; retrying with -arch={candidates[idx + 1]}",
+                file=sys.stderr,
+            )
+            continue
+        break
+    raise RuntimeError(f"nvcc failed ({' '.join(last_cmd)}):\n{last_err}")
 
 
 def sample_tdp_clock(
@@ -564,8 +601,9 @@ def run_calibrate(args: argparse.Namespace) -> int:
             gemm_available = False
             if not args.skip_gemm:
                 try:
+                    gemm_flags = [*_cuda_lib_rpath_flags(args.nvcc), "-lcublasLt"]
                     compile_microbench(
-                        args.nvcc, MICROBENCH_DIR / "gemm_bench.cu", gm_bin, sm_arch, ["-lcublasLt"], env=child_env
+                        args.nvcc, MICROBENCH_DIR / "gemm_bench.cu", gm_bin, sm_arch, gemm_flags, env=child_env
                     )
                     gemm_available = True
                 except RuntimeError as exc:
@@ -588,13 +626,23 @@ def run_calibrate(args: argparse.Namespace) -> int:
             if smi["compute_cap"] == "unknown" and bw_data.get("compute_cap"):
                 smi["compute_cap"] = bw_data["compute_cap"]
                 smi["sm_arch"] = "sm_" + bw_data["compute_cap"].replace(".", "")
+            if smi["boost_sm_clock_mhz"] is None and bw_data.get("clock_rate_mhz"):
+                clk_val = float(bw_data["clock_rate_mhz"])
+                if clk_val > 0:
+                    smi["boost_sm_clock_mhz"] = round(clk_val, 1)
+
+            # Auto-include nvfp4 on Blackwell+ (SM >= 100) for both cuBLASLt gemm_bench and cutlass_profiler.
+            effective_dtypes = [x.strip() for x in (args.dtypes or "").split(",") if x.strip()]
+            sm_num_m = re.search(r"sm_(\d+)", smi.get("sm_arch", ""))
+            if sm_num_m and int(sm_num_m.group(1)) >= 100 and "nvfp4" not in effective_dtypes:
+                effective_dtypes.append("nvfp4")
 
             gemm_sol: dict = {}
             if gemm_available:
                 print(f"[3/5] Sweeping cuBLASLt Tensor Core GEMM (M={args.gemm_m}, N={gn}, K={gk})...", file=sys.stderr)
                 gm_cmd = [str(gm_bin), "--gpu", "0", "--m-list", args.gemm_m, "--n", str(gn), "--k", str(gk)]
-                if args.dtypes and args.dtypes.strip():
-                    gm_cmd += ["--dtypes", args.dtypes.strip()]
+                if effective_dtypes:
+                    gm_cmd += ["--dtypes", ",".join(effective_dtypes)]
                 r_gm = run(
                     gm_cmd,
                     timeout=300,
@@ -619,7 +667,9 @@ def run_calibrate(args: argparse.Namespace) -> int:
             except json.JSONDecodeError as exc:
                 raise RuntimeError(f"microarch_bench emitted invalid JSON: {exc}") from exc
 
-            # Prefer Tensor Core GEMM burn for realistic TDP clock; fall back to FP32 burn on failure or 0 samples.
+            # Prefer Tensor Core GEMM burn for realistic TDP clock; fall back to FP32 burn only when
+            # gemm_bench fails or nvidia-smi actually supports live clock polling yet saw 0 samples.
+            can_poll_clocks = has_smi and (smi.get("idle_sm_clock_mhz") is not None)
             tdp_data: dict | None = None
             if gemm_available:
                 try:
@@ -628,9 +678,9 @@ def run_calibrate(args: argparse.Namespace) -> int:
                         args.gpu,
                         child_env,
                         "cublasLt_tensor_core",
-                        poll_nvidia_smi=has_smi,
+                        poll_nvidia_smi=can_poll_clocks,
                     )
-                    if not has_smi or (cand_tdp.get("samples", 0) > 0 and cand_tdp.get("sustained_sm_clock_mhz") is not None):
+                    if not can_poll_clocks or (cand_tdp.get("samples", 0) > 0 and cand_tdp.get("sustained_sm_clock_mhz") is not None):
                         tdp_data = cand_tdp
                     else:
                         print(
@@ -648,7 +698,7 @@ def run_calibrate(args: argparse.Namespace) -> int:
                     args.gpu,
                     child_env,
                     "fp32_fma",
-                    poll_nvidia_smi=has_smi,
+                    poll_nvidia_smi=can_poll_clocks,
                 )
 
             sustained_mhz = tdp_data["sustained_sm_clock_mhz"] or smi["boost_sm_clock_mhz"]
@@ -668,12 +718,7 @@ def run_calibrate(args: argparse.Namespace) -> int:
             if cutlass_bin and not args.skip_cutlass:
                 tools_status["cutlass_profiler"] = True
                 m_list = [int(x) for x in args.gemm_m.split(",") if x.strip()]
-                dtypes = [x.strip() for x in args.dtypes.split(",") if x.strip()]
-                # Auto-include nvfp4 on Blackwell+ (SM >= 100) when probing with cutlass_profiler
-                sm_num_m = re.search(r"sm_(\d+)", smi.get("sm_arch", ""))
-                if sm_num_m and int(sm_num_m.group(1)) >= 100 and "nvfp4" not in dtypes:
-                    dtypes.append("nvfp4")
-                cutlass_sol = probe_cutlass(cutlass_bin, child_env, m_list, gn, gk, dtypes)
+                cutlass_sol = probe_cutlass(cutlass_bin, child_env, m_list, gn, gk, effective_dtypes)
                 gemm_sol = merge_gemm_sol(gemm_sol, cutlass_sol)
             else:
                 tools_status["cutlass_profiler"] = False
@@ -698,7 +743,7 @@ def run_calibrate(args: argparse.Namespace) -> int:
         l2_bytes = int(bw_data["l2_bytes"])
         flush_bytes = int(bw_data.get("flush_bytes", 0))
         flush_warning = None
-        if flush_bytes > 0 and flush_bytes < 2 * l2_bytes:
+        if bw_data.get("l2_flush_valid") is False or (flush_bytes > 0 and flush_bytes < 2 * l2_bytes):
             flush_warning = (
                 f"flush_bytes ({flush_bytes}) < 2*l2_bytes ({2 * l2_bytes}); cold-L2 measurements may be L2-warm."
             )

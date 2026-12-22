@@ -215,10 +215,7 @@ def _lookup_gemm_tflops(gpu: dict[str, Any], spec: dict[str, Any]) -> tuple[floa
         val = float(gpu["bf16_tflops"])
         if val > 0:
             return val, False
-    # If an explicit non-default dtype or small_m_tc op has no calibrated ceiling, signal NEEDS_CALIBRATION!
-    if dtype != "bf16" or str(spec.get("modality", "")) == "small_m_tc":
-        return None, True
-    # Only fallback for uncalibrated BF16 if user explicitly provided no GEMM table at all
+    # No calibrated GEMM ceiling for this dtype/shape: fail closed with NEEDS_CALIBRATION.
     return None, True
 
 
@@ -295,13 +292,23 @@ def _compute_op_floor_ms(spec: dict[str, Any], machine: dict[str, Any]) -> tuple
         else:
             t_vram = 0.0
 
+        is_tc_op = (
+            modality == "small_m_tc"
+            or spec.get("gemm_m") is not None
+            or spec.get("mma_m") is not None
+            or spec.get("calibrated_tflops") is not None
+            or str(spec.get("compute_unit", "")).lower().strip() == "tensor_core"
+            or (tot_vram == 0.0 and flops > 0)
+        )
         t_comp = 0.0
+        has_t_comp = False
         if flops > 0:
             tflops, miss_cal = _lookup_gemm_tflops(gpu, spec)
-            if miss_cal or tflops is None:
-                needs_cal = True
-            else:
+            if tflops is not None and not miss_cal:
                 t_comp = flops / (tflops * 1e9)
+                has_t_comp = True
+            elif is_tc_op:
+                needs_cal = True
 
         if modality == "constrained" and spec.get("max_parallelism") and gpu.get("sm_count"):
             occ_cap = min(1.0, float(spec["max_parallelism"]) / float(gpu["sm_count"]))
@@ -311,7 +318,7 @@ def _compute_op_floor_ms(spec: dict[str, Any], machine: dict[str, Any]) -> tuple
 
         if tot_vram > 0 or (flops == 0 and not candidates):
             candidates.append((t_vram + launch_ms, "gpu_vram"))
-        if flops > 0 and not needs_cal:
+        if has_t_comp:
             candidates.append((t_comp + launch_ms, "gpu_compute"))
 
     # 2. Host DRAM / PCIe / Unified Memory (UMA) contention

@@ -74,13 +74,15 @@ $$\Delta_{\text{recoverable}, i} = \text{share}_i \times \left(1 - \frac{T_{\tex
 Always escalate from cheapest (0 GPU lease) to most expensive:
 
 1. **Zero-GPU Static Audit** (fails closed on local stack spills, forbidden SASS,
-   or `cpu_cabi` heap/thread leaks & missing/illegal SIMD):
+   or `cpu_cabi` heap/thread leaks & missing/illegal SIMD; pass `--base-family`
+   for FP32/auto-vectorized kernels so `sve2`/`avx512_vnni` audit base vector width):
    ```bash
    kaze-kit profile static-audit --ptxas-log build/<target>/<kernel>.ptxas.log --sass build/<target>/<kernel>.sass --forbid-sass <regex>
    kaze-kit profile static-audit --cpu-so artifacts/kernels/<target>/<kernel>.so --cpu-isa <isa>
    ```
 2. **Timeline & Bubble Audit (`SYNC_BUBBLE >= 10%`)**:
-   Capture a minimal single-scenario `nsys profile` trace and run:
+   Capture a minimal single-scenario `nsys profile` trace (optionally passing
+   `--nvtx-range <name>` on `.sqlite` exports) and run:
    ```bash
    kaze-kit profile nsys --rep .kaze/roofline/profiles/step.nsys-rep --step-wall-ms <ms>
    ```

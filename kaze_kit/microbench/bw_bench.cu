@@ -264,6 +264,30 @@ static size_t effective_free_gpu_bytes(const cudaDeviceProp& prop, size_t free_m
   return std::max(free_mem, uma_safe);
 }
 
+static void print_json_escaped(const char* s) {
+  putchar('"');
+  for (const unsigned char* p = (const unsigned char*)s; p && *p; ++p) {
+    unsigned char c = *p;
+    switch (c) {
+      case '"':  fputs("\\\"", stdout); break;
+      case '\\': fputs("\\\\", stdout); break;
+      case '\b': fputs("\\b", stdout); break;
+      case '\f': fputs("\\f", stdout); break;
+      case '\n': fputs("\\n", stdout); break;
+      case '\r': fputs("\\r", stdout); break;
+      case '\t': fputs("\\t", stdout); break;
+      default:
+        if (c < 0x20) {
+          printf("\\u%04x", (unsigned int)c);
+        } else {
+          putchar((int)c);
+        }
+        break;
+    }
+  }
+  putchar('"');
+}
+
 int main(int argc, char** argv) {
   int device = 0;
   int warmup = 5;
@@ -395,7 +419,9 @@ int main(int argc, char** argv) {
   // Working-set sweep (warm L2 vs cold VRAM) on read-only and 50/50 copy.
   const size_t ws_mibs[] = {1, 4, 16, 64, 256, 512, 1024};
   printf("{\n");
-  printf("  \"device\": \"%s\",\n", prop.name);
+  printf("  \"device\": ");
+  print_json_escaped(prop.name);
+  printf(",\n");
   printf("  \"sm_count\": %d,\n", prop.multiProcessorCount);
   printf("  \"compute_cap\": \"%d.%d\",\n", prop.major, prop.minor);
   printf("  \"integrated\": %s,\n", prop.integrated ? "true" : "false");

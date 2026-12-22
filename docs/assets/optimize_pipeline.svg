@@ -170,7 +170,7 @@
 
   <!-- Right Side Regime Table (x=930..1156) -->
   <rect x="930" y="116" width="226" height="44" rx="6" fill="#FFFFFF" stroke="#1D4ED8" stroke-width="1.1"/>
-  <text x="940" y="133" class="pill" fill="#1E3A8A">G = 1 · MACRO / TOP OP &gt; 50%</text>
+  <text x="940" y="133" class="pill" fill="#1E3A8A">G = 1 · MACRO / TOP OP ≥ 30% / T<tspan dy="2" font-size="7.2">land</tspan><tspan dy="-2"> &gt; 4m</tspan></text>
   <text x="940" y="149" class="gate-d">Solo-First (1 GPU) + async land --bg</text>
 
   <rect x="930" y="168" width="226" height="44" rx="6" fill="#FFFFFF" stroke="#047857" stroke-width="1.1"/>

@@ -53,7 +53,9 @@ def _read_meminfo_gib() -> dict[str, float]:
     return out
 
 
-def _detect_is_uma(machine_toml: Path, hw_profile_json: Path, skip_gpu: bool) -> bool | None:
+def _detect_is_uma(
+    machine_toml: Path, hw_profile_json: Path, skip_gpu: bool, gpu_id: int | None = None
+) -> bool | None:
     if machine_toml.is_file():
         try:
             m = tomllib.loads(machine_toml.read_text(encoding="utf-8"))
@@ -70,8 +72,12 @@ def _detect_is_uma(machine_toml: Path, hw_profile_json: Path, skip_gpu: bool) ->
             pass
     if not skip_gpu:
         try:
+            cmd = ["nvidia-smi"]
+            if gpu_id is not None:
+                cmd += ["-i", str(gpu_id)]
+            cmd += ["--query-gpu=memory.total", "--format=csv,noheader,nounits"]
             proc = subprocess.run(
-                ["nvidia-smi", "--query-gpu=memory.total", "--format=csv,noheader,nounits"],
+                cmd,
                 capture_output=True,
                 text=True,
                 encoding="utf-8",
@@ -81,10 +87,13 @@ def _detect_is_uma(machine_toml: Path, hw_profile_json: Path, skip_gpu: bool) ->
             )
             if proc.returncode == 0:
                 first = proc.stdout.strip().splitlines()[0].strip() if proc.stdout.strip() else ""
-                if first and (first.startswith("[") or first.upper() == "N/A"):
+                if first in ("[N/A]", "[Not Supported]") or first.upper() in ("N/A", "NOT SUPPORTED"):
                     return True
-                if first.isdigit():
-                    return False
+                try:
+                    if float(first) > 0.0:
+                        return False
+                except ValueError:
+                    pass
         except Exception:
             pass
     return None
@@ -111,33 +120,49 @@ def _probe_cpu_isa() -> tuple[str, list[str]]:
         return "scalar", []
     common = set.intersection(*sets)
     if mach in ("x86_64", "amd64"):
+        avx512_base = {"avx512f", "avx512bw", "avx512vl", "avx512dq"}
+        avx2_base = {"avx2", "fma", "f16c"}
         detected = [
             f
-            for f in ("avx2", "avx_vnni", "avx512f", "avx512_vnni", "avx512_bf16", "amx_tile", "amx_bf16", "amx_int8")
+            for f in (
+                "avx2",
+                "fma",
+                "f16c",
+                "avx_vnni",
+                "avx512f",
+                "avx512bw",
+                "avx512vl",
+                "avx512dq",
+                "avx512_vnni",
+                "avx512_bf16",
+                "amx_tile",
+                "amx_bf16",
+                "amx_int8",
+            )
             if f in common
         ]
-        if {"amx_tile", "amx_bf16", "amx_int8"} <= common:
+        if {"amx_tile", "amx_bf16", "amx_int8"} <= common and avx512_base <= common:
             tier = "amx"
-        elif {"avx512f", "avx512_bf16"} <= common:
+        elif avx512_base <= common and "avx512_bf16" in common:
             tier = "avx512_bf16"
-        elif {"avx512f", "avx512_vnni"} <= common:
+        elif avx512_base <= common and "avx512_vnni" in common:
             tier = "avx512_vnni"
-        elif {"avx512f", "avx512bw", "avx512vl"} <= common:
+        elif avx512_base <= common:
             tier = "avx512"
-        elif {"avx2", "avx_vnni"} <= common:
+        elif avx2_base <= common and "avx_vnni" in common:
             tier = "avx_vnni"
-        elif "avx2" in common:
+        elif avx2_base <= common:
             tier = "avx2"
         else:
             tier = "scalar"
         return tier, detected
     if mach in ("aarch64", "arm64"):
         detected = [f for f in ("asimd", "neon", "asimddp", "bf16", "i8mm", "sve", "sve2") if f in common]
-        if "sve2" in common:
+        if {"sve2", "bf16", "i8mm"} <= common:
             tier = "sve2"
         elif "sve" in common:
             tier = "sve"
-        elif "i8mm" in common:
+        elif {"i8mm", "bf16"} <= common:
             tier = "i8mm"
         elif "bf16" in common:
             tier = "bf16"
@@ -309,7 +334,7 @@ def run_doctor(
         if gpu_info.get("ok") and gpu_info.get("processes"):
             warnings.append(f"Active external GPU processes detected: {len(gpu_info['processes'])}")
 
-    is_uma = _detect_is_uma(machine_toml, hw_profile_json, skip_gpu)
+    is_uma = _detect_is_uma(machine_toml, hw_profile_json, skip_gpu, gpu_id=(gpu_ids[0] if gpu_ids else None))
     uma_info = _check_uma_fragmentation(is_uma=is_uma)
     if uma_info.get("warning"):
         warnings.append(str(uma_info["warning"]))

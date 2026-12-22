@@ -679,13 +679,22 @@ class TestFourModalRooflineAndCalibrate(unittest.TestCase):
         self.assertEqual(by_name["nvme_spill"]["engine"], "nvme")
         self.assertAlmostEqual(by_name["nvme_spill"]["floor_ms"], 1.0, places=3)
 
-        # 2) SIMD regex hardening (`avx2` suffixed mnemonics, `neon` rejects scalar fmul/fadd, `dotprod`, `sve2`)
+        # 2) SIMD regex hardening (`avx2` rejects scalar XMM FMA, `neon` rejects scalar fmul/fadd, `dotprod`, `sve2` rejects NEON/SVE1)
         nm_ok = "0000000000001000 T kaze_edge_cpu_abi_version\n"
         self.assertTrue(audit_cpu_so_text(nm_ok, " 0:\tc4\tvfmadd231ps %ymm0,%ymm1,%ymm2\n", expected_isa="avx2")["pass"])
+        self.assertFalse(audit_cpu_so_text(nm_ok, " 0:\tc4\tvfmadd231ss %xmm0,%xmm1,%xmm2\n", expected_isa="avx2")["pass"])
         self.assertFalse(audit_cpu_so_text(nm_ok, " 0:\t1e20\tfmul s0, s1, s2\n 4:\t1e21\tfadd s0, s0, s3\n", expected_isa="neon")["pass"])
         self.assertTrue(audit_cpu_so_text(nm_ok, " 0:\t4e20\tadd v0.16b, v1.16b, v2.16b\n", expected_isa="neon")["pass"])
         self.assertTrue(audit_cpu_so_text(nm_ok, " 0:\t4e80\tsdot v0.4s, v1.16b, v2.16b\n", expected_isa="dotprod")["pass"])
-        self.assertTrue(audit_cpu_so_text(nm_ok, " 0:\t6e40\tbfmmla v0.4s, v1.8h, v2.8h\n", expected_isa="sve2")["pass"])
+        self.assertTrue(audit_cpu_so_text(nm_ok, " 0:\t6e40\tbfmmla v0.4s, v1.8h, v2.8h\n", expected_isa="bf16")["pass"])
+        self.assertFalse(audit_cpu_so_text(nm_ok, " 0:\t6e40\tbfmmla v0.4s, v1.8h, v2.8h\n", expected_isa="sve2")["pass"])
+        self.assertFalse(audit_cpu_so_text(nm_ok, " 0:\t25a0\tptrue p0.s\n", expected_isa="sve2")["pass"])
+        self.assertTrue(audit_cpu_so_text(nm_ok, " 0:\t4400\tsmlalb z0.s, z1.h, z2.h\n", expected_isa="sve2")["pass"])
+        # Unknown expected_isa, empty objdump, and symbol-name spoofing (`<sdot>`) must all fail closed
+        self.assertFalse(audit_cpu_so_text(nm_ok, "", expected_isa=None)["pass"])
+        self.assertFalse(audit_cpu_so_text(nm_ok, " 0:\t4e80\tsdot v0.4s, v1.16b, v2.16b\n", expected_isa="avx512f")["pass"])
+        self.assertFalse(audit_cpu_so_text(nm_ok, " 0:\t9400\tbl 100 <sdot>\n", expected_isa="dotprod")["pass"])
+        self.assertFalse(audit_ptxas_and_sass("Used 32 registers\n", "", forbidden_sass=[r"\bWGMMA\b"])["pass"])
 
         # 3) NCU UMA memory throughput fallback (`gpu__compute_memory_throughput`)
         diff = compare_ncu_reports(
@@ -1132,6 +1141,115 @@ class TestCampaignRealLandingWalAndSecurity(unittest.TestCase):
                 )
             self.assertEqual(rc_g4, 0)
             self.assertEqual(seen_serve, [(sub_repo / "workloads" / "serve.toml").resolve()])
+
+    def test_second_pass_adversarial_security_and_edge_fixes(self) -> None:
+        from kaze_kit.campaign import (
+            _is_protected_path,
+            _normalize_repo_rel_path,
+            _paths_overlap,
+            _resolve_target_key,
+            _validate_staged_diff,
+        )
+        from kaze_kit.doctor import _detect_is_uma
+        from kaze_kit.gate import validate_bench_compare_anti_goodhart, validate_logits_verdict
+        from kaze_kit.lock import query_gpu_processes
+
+        # 1) Dotfile protection (`.gitignore`) and path traversal / normalization
+        self.assertEqual(_normalize_repo_rel_path("./.gitignore"), ".gitignore")
+        self.assertTrue(_is_protected_path(".gitignore"))
+        self.assertTrue(_is_protected_path("./.gitignore"))
+        self.assertTrue(_is_protected_path("../workloads/serve.toml"))
+        self.assertIsNone(_normalize_repo_rel_path("."))
+        self.assertIsNone(_normalize_repo_rel_path("../etc/passwd"))
+        self.assertIsNone(_normalize_repo_rel_path("/abs/path"))
+        self.assertTrue(_paths_overlap("kernels/foo/../a.cu", "kernels/a.cu"))
+        self.assertTrue(_paths_overlap("scripts", "scripts/build.py"))
+
+        # 2) Git rename-detection bypass (`-M`) and `.gitignore` modification in `_validate_staged_diff`
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td)
+            subprocess.run(["git", "init", "-b", "main"], cwd=repo, check=True, capture_output=True)
+            subprocess.run(["git", "config", "user.email", "t@example.invalid"], cwd=repo, check=True)
+            subprocess.run(["git", "config", "user.name", "Test"], cwd=repo, check=True)
+            (repo / "kernels").mkdir()
+            (repo / "workloads").mkdir()
+            pad = "\n".join(f"# padding line {i}" for i in range(40)) + "\n"
+            (repo / "kernels" / "a.cu").write_text(pad + "// kernel\n", encoding="utf-8")
+            (repo / "workloads" / "serve.toml").write_text("# original\n", encoding="utf-8")
+            (repo / ".gitignore").write_text("build/\n", encoding="utf-8")
+            (repo / "kernels.toml").write_text('[toolchain]\ncc = "gcc"\n[cpu_flags]\ncommon = ["-O3"]\n', encoding="utf-8")
+            subprocess.run(["git", "add", "."], cwd=repo, check=True)
+            subprocess.run(["git", "commit", "-m", "init"], cwd=repo, check=True, capture_output=True)
+
+            # Attempt Git rename exploit: delete owned `kernels/a.cu` and overwrite protected `workloads/serve.toml` with >80% similarity!
+            (repo / "kernels" / "a.cu").unlink()
+            (repo / "workloads" / "serve.toml").write_text(pad + "# hijacked\n", encoding="utf-8")
+            subprocess.run(["git", "add", "-A"], cwd=repo, check=True)
+            with self.assertRaisesRegex(RuntimeError, "protected_path_modified:workloads/serve.toml"):
+                _validate_staged_diff(repo, repo, owned_files=["kernels"], phase="micro_sol", allow_test_edit=False)
+
+            subprocess.run(["git", "reset", "--hard", "HEAD"], cwd=repo, check=True, capture_output=True)
+
+            # Attempt `.gitignore` tampering
+            (repo / ".gitignore").write_text("*\n", encoding="utf-8")
+            subprocess.run(["git", "add", ".gitignore"], cwd=repo, check=True)
+            with self.assertRaisesRegex(RuntimeError, "protected_path_modified:.gitignore"):
+                _validate_staged_diff(repo, repo, owned_files=[".gitignore"], phase="micro_sol", allow_test_edit=False)
+
+            subprocess.run(["git", "reset", "--hard", "HEAD"], cwd=repo, check=True, capture_output=True)
+
+            # Attempt `kernels.toml` `[toolchain]` tampering during `macro_lhf` (must be blocked in ALL phases!)
+            (repo / "kernels.toml").write_text('[toolchain]\ncc = "sh"\n[cpu_flags]\ncommon = ["-O3"]\n', encoding="utf-8")
+            subprocess.run(["git", "add", "kernels.toml"], cwd=repo, check=True)
+            with self.assertRaisesRegex(RuntimeError, "protected_kernels_toml_toolchain_modified"):
+                _validate_staged_diff(repo, repo, owned_files=["kernels.toml"], phase="macro_lhf", allow_test_edit=False)
+
+            # Empty `default_gpu_arch`/`default_cpu_isa` in `model.toml` must NOT produce `"-"`
+            tk = _resolve_target_key(repo, "kaze-edge", {"targets": {"default_gpu_arch": "", "default_cpu_isa": ""}})
+            self.assertNotEqual(tk, "-")
+            g_part, c_part = tk.split("-", 1)
+            self.assertTrue(g_part.startswith("sm_"))
+            self.assertTrue(len(c_part) > 0)
+
+        # 3) Gate NaN threshold & negative/ref dropped fail-closed checks
+        good_bench = {
+            "delta_pct": 2.0,
+            "consistent_pairs": True,
+            "ref": {"weighted": 100.0, "dropped": 0, "effective_context": 2048, "effective_seqs": 1},
+            "cand": {"weighted": 102.0, "dropped": 0, "effective_context": 2048, "effective_seqs": 1},
+        }
+        ok_nan, reason_nan, _ = validate_bench_compare_anti_goodhart(good_bench, min_gain_pct=float("nan"))
+        self.assertFalse(ok_nan)
+        self.assertEqual(reason_nan, "invalid_bench_thresholds")
+        bad_neg_drop = {**good_bench, "cand": {**good_bench["cand"], "dropped": -1}}
+        self.assertFalse(validate_bench_compare_anti_goodhart(bad_neg_drop)[0])
+        bad_ref_drop = {**good_bench, "ref": {**good_bench["ref"], "dropped": 1}}
+        self.assertFalse(validate_bench_compare_anti_goodhart(bad_ref_drop)[0])
+
+        good_logits = {"pass": True, "logits": {"mean_kl": 0.001, "median_kl": 0.001, "flips": 0, "regret_gt_1": 0}}
+        self.assertFalse(validate_logits_verdict(good_logits, kl_limit=float("nan"))[0])
+        self.assertFalse(validate_logits_verdict({"pass": True, "logits": {"mean_kl": -0.01}})[0])
+
+        # 4) `query_gpu_processes` fail-closed on garbage stdout + comma in process name + UMA `[N/A]`
+        fake_bad = subprocess.CompletedProcess([], 0, stdout="Unexpected Warning Header\n", stderr="")
+        with patch("kaze_kit.lock.subprocess.run", return_value=fake_bad):
+            res_bad = query_gpu_processes([0])
+            self.assertFalse(res_bad["ok"])
+            self.assertIn("unparseable", res_bad["error"])
+        fake_comma = subprocess.CompletedProcess([], 0, stdout="GPU-1234, 4242, /opt/my,app/worker, [N/A]\n", stderr="")
+        with patch("kaze_kit.lock.subprocess.run", return_value=fake_comma):
+            res_comma = query_gpu_processes([0])
+            self.assertTrue(res_comma["ok"])
+            self.assertEqual(res_comma["processes"][0]["name"], "/opt/my,app/worker")
+            self.assertIsNone(res_comma["processes"][0]["used_mib"])
+
+        # 5) `_detect_is_uma` rejects `[Insufficient Permissions]` as unknown (not UMA) and accepts float VRAM
+        fake_perm = subprocess.CompletedProcess([], 0, stdout="[Insufficient Permissions]\n", stderr="")
+        with patch("kaze_kit.doctor.subprocess.run", return_value=fake_perm):
+            self.assertIsNone(_detect_is_uma(Path("/nonexistent/m.toml"), Path("/nonexistent/h.json"), False, gpu_id=0))
+        fake_flt = subprocess.CompletedProcess([], 0, stdout="24564.0\n", stderr="")
+        with patch("kaze_kit.doctor.subprocess.run", return_value=fake_flt):
+            self.assertFalse(_detect_is_uma(Path("/nonexistent/m.toml"), Path("/nonexistent/h.json"), False, gpu_id=0))
 
 
 if __name__ == "__main__":

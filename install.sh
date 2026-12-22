@@ -64,17 +64,24 @@ if [ "$INSTALL_CLI" -eq 1 ]; then
     BIN_DIR="$HOME/.local/bin"
     echo "[kaze-skills] Installing kaze-kit CLI into isolated venv ($VENV_DIR) ..."
     mkdir -p "$(dirname "$VENV_DIR")" "$BIN_DIR"
+    VENV_OK=1
     if [ ! -x "$VENV_DIR/bin/python" ]; then
-      python3 -m venv "$VENV_DIR"
+      if ! python3 -m venv --system-site-packages "$VENV_DIR" 2>/dev/null && ! python3 -m venv "$VENV_DIR"; then
+        rm -rf "$VENV_DIR"
+        VENV_OK=0
+      fi
     fi
-    if "$VENV_DIR/bin/python" -m pip install --no-build-isolation --no-deps -e "$REPO_DIR" >/dev/null 2>&1; then
-      ln -sfn "$VENV_DIR/bin/kaze-kit" "$BIN_DIR/kaze-kit"
-      echo "[kaze-skills] linked $BIN_DIR/kaze-kit -> $VENV_DIR/bin/kaze-kit"
-      CLI_INSTALLED=1
-    elif "$VENV_DIR/bin/python" -m pip install -e "$REPO_DIR"; then
-      ln -sfn "$VENV_DIR/bin/kaze-kit" "$BIN_DIR/kaze-kit"
-      echo "[kaze-skills] linked $BIN_DIR/kaze-kit -> $VENV_DIR/bin/kaze-kit"
-      CLI_INSTALLED=1
+    if [ "$VENV_OK" -eq 1 ]; then
+      if "$VENV_DIR/bin/python" -m pip install --no-build-isolation --no-deps -e "$REPO_DIR" >/dev/null 2>&1; then
+        ln -sfn "$VENV_DIR/bin/kaze-kit" "$BIN_DIR/kaze-kit"
+        echo "[kaze-skills] linked $BIN_DIR/kaze-kit -> $VENV_DIR/bin/kaze-kit"
+        CLI_INSTALLED=1
+      elif "$VENV_DIR/bin/python" -m pip install --no-deps -e "$REPO_DIR" >/dev/null 2>&1 \
+        || "$VENV_DIR/bin/python" -m pip install -e "$REPO_DIR"; then
+        ln -sfn "$VENV_DIR/bin/kaze-kit" "$BIN_DIR/kaze-kit"
+        echo "[kaze-skills] linked $BIN_DIR/kaze-kit -> $VENV_DIR/bin/kaze-kit"
+        CLI_INSTALLED=1
+      fi
     fi
   fi
   if [ "$CLI_INSTALLED" -eq 0 ]; then

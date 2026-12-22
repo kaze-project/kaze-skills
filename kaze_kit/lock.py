@@ -196,9 +196,22 @@ def _pid_alive(pid: int) -> bool:
         return True
     try:
         os.kill(pid, 0)
-        return True
     except OSError as exc:
-        return exc.errno == errno.EPERM
+        if exc.errno != errno.EPERM:
+            return False
+    # Guard against un-reaped zombie (`Z`) processes on Linux whose PID still responds to `kill(pid, 0)`.
+    stat_p = Path(f"/proc/{pid}/stat")
+    if stat_p.is_file():
+        try:
+            raw = stat_p.read_text(encoding="utf-8", errors="replace")
+            rp = raw.rfind(")")
+            if rp != -1:
+                fields = raw[rp + 1 :].split()
+                if fields and fields[0] in ("Z", "X", "x"):
+                    return False
+        except OSError:
+            pass
+    return True
 
 
 def _acquire_one(path: Path, timeout_s: float | None) -> int:
@@ -376,6 +389,9 @@ def query_gpu_processes(gpu_ids: list[int]) -> dict[str, Any]:
         return {"ok": False, "error": str(exc), "processes": []}
 
     if proc.returncode != 0:
+        combined = f"{proc.stdout}\n{proc.stderr}"
+        if "Not Supported" in combined or "[N/A]" in combined:
+            return {"ok": True, "gpu_ids": gpu_ids, "uma_unsupported": True, "processes": []}
         return {"ok": False, "error": proc.stderr.strip() or f"rc={proc.returncode}", "processes": []}
 
     out = proc.stdout.strip()
@@ -383,18 +399,44 @@ def query_gpu_processes(gpu_ids: list[int]) -> dict[str, Any]:
         return {"ok": True, "gpu_ids": gpu_ids, "processes": []}
 
     procs: list[dict[str, str | None]] = []
-    for line in out.splitlines():
-        cols = [c.strip() for c in line.split(",")]
-        if len(cols) >= 3 and cols[1].isdigit():
-            used_raw = cols[3] if len(cols) >= 4 else ""
+    unparsed: list[str] = []
+    for raw_line in out.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        if line in ("[Not Supported]", "Not Supported", "[N/A]", "N/A"):
+            continue
+        # Parse from both ends so commas inside `process_name` never shift `used_memory`.
+        head = line.split(",", 2)
+        if len(head) == 3 and head[1].strip().isdigit():
+            gpu_uuid = head[0].strip()
+            pid_s = head[1].strip()
+            rest = head[2]
+            if "," in rest:
+                name_s, used_raw = rest.rsplit(",", 1)
+                name_s = name_s.strip()
+                used_raw = used_raw.strip()
+            else:
+                name_s = rest.strip()
+                used_raw = ""
+            used_upper = used_raw.upper()
             used_mib: str | None = (
-                None if (not used_raw or used_raw.startswith("[")) else used_raw
+                None
+                if (not used_raw or used_raw.startswith("[") or used_upper in ("N/A", "NOT SUPPORTED"))
+                else used_raw
             )
-            procs.append(
-                {"gpu_uuid": cols[0], "pid": cols[1], "name": cols[2], "used_mib": used_mib}
-            )
-    if not procs and "[Not Supported]" in out:
+            procs.append({"gpu_uuid": gpu_uuid, "pid": pid_s, "name": name_s, "used_mib": used_mib})
+        else:
+            unparsed.append(line)
+    if not procs and not unparsed and ("Not Supported" in out or "[N/A]" in out or out.upper() == "N/A"):
         return {"ok": True, "gpu_ids": gpu_ids, "uma_unsupported": True, "processes": []}
+    if unparsed:
+        return {
+            "ok": False,
+            "gpu_ids": gpu_ids,
+            "error": f"unparseable_nvidia_smi_output:{unparsed[0][:120]}",
+            "processes": procs,
+        }
     return {"ok": True, "gpu_ids": gpu_ids, "processes": procs}
 
 

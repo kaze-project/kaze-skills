@@ -97,6 +97,8 @@ def validate_bench_compare_anti_goodhart(
     """Fail-closed Anti-Goodhart checks on `<bin> bench --compare --json` output (v1 contract)."""
     if not isinstance(payload, dict) or not payload:
         return False, "invalid_bench_json", {}
+    if not math.isfinite(min_gain_pct) or not math.isfinite(max_guard_regress_pct) or max_guard_regress_pct < 0.0:
+        return False, "invalid_bench_thresholds", {}
 
     if payload.get("screen_rejected") is True:
         return (
@@ -114,12 +116,17 @@ def validate_bench_compare_anti_goodhart(
     if ref is None or cand is None:
         return False, "missing_ref_or_cand_telemetry", {}
 
+    ref_dropped = ref.get("dropped", 0)
+    ref_dropped_n: int | None = len(ref_dropped) if isinstance(ref_dropped, list) else _as_exact_int(ref_dropped)
+    if ref_dropped_n is None or ref_dropped_n != 0:
+        return False, f"reference_dropped_scenarios:{ref_dropped}", {"ref": ref}
+
     cand_dropped = cand.get("dropped", 0)
     if isinstance(cand_dropped, list):
         cand_dropped_n: int | None = len(cand_dropped)
     else:
         cand_dropped_n = _as_exact_int(cand_dropped)
-    if cand_dropped_n is None or cand_dropped_n > 0:
+    if cand_dropped_n is None or cand_dropped_n != 0:
         return False, f"candidate_dropped_scenarios:{cand_dropped}", {"cand": cand}
 
     ref_ctx = ref.get("effective_context")
@@ -179,12 +186,24 @@ def validate_logits_verdict(
     """Fail-closed evaluation of `<bin> test logits check --json` (v1 contract)."""
     if not isinstance(payload, dict) or not payload:
         return False, "invalid_logits_json", {}
+    if kl_limit is not None and (not math.isfinite(kl_limit) or kl_limit < 0.0):
+        return False, "invalid_kl_threshold", {}
+    if median_kl_limit is not None and (not math.isfinite(median_kl_limit) or median_kl_limit < 0.0):
+        return False, "invalid_median_kl_threshold", {}
+    if max_regret_1 is not None and max_regret_1 < 0:
+        return False, "invalid_max_regret_1_threshold", {}
 
     if payload.get("pass") is not True:
-        reason = str(payload.get("reason") or ("logits_missing_pass_true" if "pass" not in payload else "logits_failed"))
+        reason = str(
+            payload.get("reason")
+            or payload.get("error")
+            or ("logits_missing_pass_true" if "pass" not in payload else "logits_failed")
+        )
         details: dict[str, Any] = {"pass": payload.get("pass")}
         if isinstance(payload.get("logits"), dict):
             details["logits"] = payload["logits"]
+        if payload.get("error"):
+            details["error"] = payload.get("error")
         return False, reason, details
 
     logits = payload.get("logits")
@@ -192,13 +211,13 @@ def validate_logits_verdict(
         return False, "missing_logits_object", {}
 
     mean_kl = _as_finite_float(logits.get("mean_kl"))
-    if mean_kl is None:
+    if mean_kl is None or mean_kl < 0.0:
         return False, "missing_or_nonfinite_kl", {}
 
     median_kl: float | None = None
     if logits.get("median_kl") is not None:
         median_kl = _as_finite_float(logits.get("median_kl"))
-        if median_kl is None:
+        if median_kl is None or median_kl < 0.0:
             return False, "nonfinite_median_kl", {}
 
     max_regret: float | None = None
@@ -689,6 +708,20 @@ def run_g3_g4_abba(
             ),
             timeout=1800,
         )
+        if serve.returncode != 0 and (
+            not isinstance(serve.parsed, dict)
+            or not serve.parsed
+            or (serve.parsed.get("status") == "error" and "delta_pct" not in serve.parsed)
+            or (serve.parsed.get("pass") is False and "delta_pct" not in serve.parsed and serve.parsed.get("screen_rejected") is not True)
+        ):
+            err_msg = serve.parsed.get("error") if isinstance(serve.parsed, dict) else None
+            return GateVerdict(
+                "G3/G4",
+                False,
+                f"serve_bench_failed_rc_{serve.returncode}" + (f":{err_msg}" if err_msg else ""),
+                time.monotonic() - t0,
+                {"stderr": serve.stderr[-1500:], "parsed": serve.parsed},
+            )
         if isinstance(serve.parsed, dict) and serve.parsed:
             ok, reason, serve_metrics = validate_bench_compare_anti_goodhart(
                 serve.parsed,
@@ -698,7 +731,13 @@ def run_g3_g4_abba(
                 is_guard=False,
             )
             if not ok:
-                return GateVerdict("G3/G4", False, reason, time.monotonic() - t0, {"serve": serve_metrics})
+                return GateVerdict(
+                    "G3/G4",
+                    False,
+                    reason,
+                    time.monotonic() - t0,
+                    {"serve": serve_metrics, **({"stderr": serve.stderr[-1500:]} if serve.returncode != 0 else {})},
+                )
         if serve.returncode != 0 or not serve.parsed:
             return GateVerdict(
                 "G3/G4",
@@ -726,6 +765,20 @@ def run_g3_g4_abba(
                 ),
                 timeout=1800,
             )
+            if guard.returncode != 0 and (
+                not isinstance(guard.parsed, dict)
+                or not guard.parsed
+                or (guard.parsed.get("status") == "error" and "delta_pct" not in guard.parsed)
+                or (guard.parsed.get("pass") is False and "delta_pct" not in guard.parsed and guard.parsed.get("screen_rejected") is not True)
+            ):
+                err_msg = guard.parsed.get("error") if isinstance(guard.parsed, dict) else None
+                return GateVerdict(
+                    "G4",
+                    False,
+                    f"guard_bench_failed_rc_{guard.returncode}" + (f":{err_msg}" if err_msg else ""),
+                    time.monotonic() - t0,
+                    {"serve": serve_metrics, "stderr": guard.stderr[-1500:], "parsed": guard.parsed},
+                )
             if isinstance(guard.parsed, dict) and guard.parsed:
                 g_ok, g_reason, guard_metrics = validate_bench_compare_anti_goodhart(
                     guard.parsed,
@@ -734,7 +787,15 @@ def run_g3_g4_abba(
                 )
                 if not g_ok:
                     return GateVerdict(
-                        "G4", False, g_reason, time.monotonic() - t0, {"serve": serve_metrics, "guard": guard_metrics}
+                        "G4",
+                        False,
+                        g_reason,
+                        time.monotonic() - t0,
+                        {
+                            "serve": serve_metrics,
+                            "guard": guard_metrics,
+                            **({"stderr": guard.stderr[-1500:]} if guard.returncode != 0 else {}),
+                        },
                     )
             if guard.returncode != 0 or not guard.parsed:
                 return GateVerdict(
@@ -768,7 +829,25 @@ def run_g5_milestone(
             adapter.cmd_test_invariants(manifest, kernels_dir, weights, gpu=gpu),
             timeout=600,
         )
-        if inv.returncode != 0 or not inv.parsed:
+        if isinstance(inv.parsed, dict) and inv.parsed:
+            inv_ok, inv_reason, inv_sum = validate_invariants_verdict(inv.parsed)
+            if not inv_ok:
+                return GateVerdict(
+                    "G5",
+                    False,
+                    inv_reason,
+                    time.monotonic() - t0,
+                    {"invariants": inv_sum, **({"stderr": inv.stderr[-1500:]} if inv.returncode != 0 else {})},
+                )
+            if inv.returncode != 0:
+                return GateVerdict(
+                    "G5",
+                    False,
+                    f"invariants_exec_failed_rc_{inv.returncode}",
+                    time.monotonic() - t0,
+                    {"invariants": inv_sum, "stderr": inv.stderr[-1500:]},
+                )
+        else:
             return GateVerdict(
                 "G5",
                 False,
@@ -776,9 +855,6 @@ def run_g5_milestone(
                 time.monotonic() - t0,
                 {"stderr": inv.stderr[-1500:]},
             )
-        inv_ok, inv_reason, inv_sum = validate_invariants_verdict(inv.parsed)
-        if not inv_ok:
-            return GateVerdict("G5", False, inv_reason, time.monotonic() - t0, {"invariants": inv_sum})
 
         eff_kl = kl_limit if kl_limit is not None else _resolve_explore_baseline_kl(repo)
         logits = adapter.run_json(

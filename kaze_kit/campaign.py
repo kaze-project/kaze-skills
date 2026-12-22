@@ -20,6 +20,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import posixpath
 import re
 import shutil
 import stat
@@ -269,43 +270,109 @@ def _verify_anchor_integrity(anchor_dir: Path, expected: dict[str, str]) -> None
         raise RuntimeError("anchor_tampered: `.kaze/anchor/` checksums diverged from campaign baseline")
 
 
+def _detect_host_gpu_arch() -> str | None:
+    try:
+        proc = subprocess.run(
+            ["nvidia-smi", "--query-gpu=compute_cap", "--format=csv,noheader"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=False,
+            timeout=5,
+        )
+        if proc.returncode == 0:
+            for line in proc.stdout.splitlines():
+                cap = line.strip()
+                if "." in cap:
+                    parts = cap.split(".", 1)
+                    if parts[0].isdigit() and parts[1].isdigit():
+                        return f"sm_{parts[0]}{parts[1]}"
+    except Exception:
+        pass
+    return None
+
+
 def _resolve_target_key(repo: Path, runtime: str, model_meta: dict[str, Any]) -> str:
     targets = model_meta.get("targets", {})
     if runtime == "kaze-edge":
-        g = str(targets.get("default_gpu_arch", "sm_89"))
-        c = str(targets.get("default_cpu_isa", "avx2"))
+        from .doctor import _probe_cpu_isa
+
+        g = str(targets.get("default_gpu_arch") or "").strip()
+        c = str(targets.get("default_cpu_isa") or "").strip()
         machine = resolve_main_repo(repo) / KAZE_DIR / MACHINE_FILE
         if machine.is_file():
             m = tomllib.loads(machine.read_text(encoding="utf-8"))
-            g = str(m.get("gpu", {}).get("sm") or g)
-            c = str(m.get("host", {}).get("isa") or c)
+            g = str(m.get("gpu", {}).get("sm") or "").strip() or g
+            c = str(m.get("host", {}).get("isa") or "").strip() or c
+        if not g:
+            g = _detect_host_gpu_arch() or "sm_89"
+        if not c:
+            c = _probe_cpu_isa()[0] or "scalar"
         return f"{g}-{c}"
-    return str(targets.get("default_arch", "sm_120a"))
+    return str(targets.get("default_arch") or "sm_120a").strip()
+
+
+def _normalize_repo_rel_path(raw: str) -> str | None:
+    """Strictly normalize a repo-relative POSIX path without stripping dotfile prefixes (e.g. `.gitignore`)."""
+    s = raw.strip().replace("\\", "/")
+    if not s or "\x00" in s or s.startswith("/"):
+        return None
+    while s.startswith("./"):
+        s = s[2:]
+    s = s.rstrip("/")
+    if not s or s in (".", ".."):
+        return None
+    norm = posixpath.normpath(s)
+    if norm in ("", ".", "..") or norm.startswith("../") or norm.startswith("/"):
+        return None
+    return norm
 
 
 def _is_protected_path(rel_posix: str) -> bool:
-    norm = rel_posix.strip().lstrip("./")
+    norm = _normalize_repo_rel_path(rel_posix)
+    if norm is None:
+        return True  # Fail closed on traversal / absolute / malformed paths
     for prot in TRUSTED_MAIN_PATHS:
-        if norm == prot or norm.startswith(prot.rstrip("/") + "/"):
+        p = prot.rstrip("/")
+        if norm == p or norm.startswith(p + "/"):
             return True
     return False
 
 
 def _paths_overlap(path_a: str, path_b: str) -> bool:
-    a = path_a.strip().lstrip("./").rstrip("/")
-    b = path_b.strip().lstrip("./").rstrip("/")
+    a = _normalize_repo_rel_path(path_a)
+    b = _normalize_repo_rel_path(path_b)
     if not a or not b:
         return False
     return a == b or a.startswith(b + "/") or b.startswith(a + "/")
 
 
 def _path_matches_owned(rel_posix: str, owned_files: list[str]) -> bool:
-    norm = rel_posix.strip().lstrip("./")
+    norm = _normalize_repo_rel_path(rel_posix)
+    if norm is None:
+        return False
     for own in owned_files:
-        o = own.strip().lstrip("./").rstrip("/")
-        if norm == o or norm.startswith(o + "/"):
+        o = _normalize_repo_rel_path(own)
+        if o and (norm == o or norm.startswith(o + "/")):
             return True
     return False
+
+
+_REQUIRE_SIMD_BASE_FAMILY: dict[str, str] = {
+    "avx2": "avx2",
+    "avx_vnni": "avx2",
+    "avx512": "avx512",
+    "avx512_vnni": "avx512",
+    "avx512_bf16": "avx512",
+    "amx": "avx512",
+    "neon": "neon",
+    "dotprod": "neon",
+    "bf16": "neon",
+    "i8mm": "neon",
+    "sve": "sve",
+    "sve2": "sve",
+}
 
 
 def recommended_max_gpu_lanes(
@@ -504,9 +571,21 @@ def prepare_lane(
                         f"median_land_min={state.get('median_land_min')}). Pass --force only if justified."
                     )
 
-        req_files = sorted({f.strip().lstrip("./").rstrip("/") for f in (owned_files or []) if f.strip()})
+        req_files_set: set[str] = set()
+        for raw_f in (owned_files or []):
+            if not str(raw_f).strip():
+                continue
+            norm_f = _normalize_repo_rel_path(str(raw_f))
+            if norm_f is None:
+                raise RuntimeError(f"Invalid ownership path `{raw_f}` (must be a clean repo-relative path).")
+            req_files_set.add(norm_f)
+        req_files = sorted(req_files_set)
+        if state.get("phase") == "micro_sol" and not req_files:
+            raise RuntimeError(
+                "Micro-SOL lanes must declare explicit `--own <path>` ownership (prevents unowned lanes from overwriting sibling lanes)."
+            )
         for f in req_files:
-            if _is_protected_path(f):
+            if _is_protected_path(f) or any(_paths_overlap(f, prot) for prot in TRUSTED_MAIN_PATHS):
                 raise RuntimeError(f"Cannot grant ownership of protected Trusted-Main path `{f}`.")
         for other_name, other in active_lanes.items():
             other_owned = list(other.get("owned_files", []))
@@ -708,27 +787,44 @@ def submit_commit(
 
 
 def _check_kernels_toml_integrity(main_repo: Path, scratch: Path) -> None:
-    """Ensure micro-phase edits to `kernels.toml` never weaken `[toolchain]`, `forbidden_sass`, or `cpu_flags.isa`."""
-    old_p = main_repo / "kernels.toml"
+    """Ensure candidate edits to `kernels.toml` never weaken `[toolchain]`, compiler/ISA flags, or static-audit rules."""
     new_p = scratch / "kernels.toml"
-    if not old_p.is_file() or not new_p.is_file():
-        return
-    old_d = tomllib.loads(old_p.read_text(encoding="utf-8"))
+    if main_repo.resolve() == scratch.resolve():
+        head_proc = _git(scratch, "show", "HEAD:kernels.toml", check=False)
+        if head_proc.returncode != 0:
+            return
+        old_text = head_proc.stdout
+    else:
+        old_p = main_repo / "kernels.toml"
+        if not old_p.is_file():
+            return
+        old_text = old_p.read_text(encoding="utf-8")
+    if not new_p.is_file():
+        raise RuntimeError("protected_kernels_toml_deleted")
+    old_d = tomllib.loads(old_text)
     new_d = tomllib.loads(new_p.read_text(encoding="utf-8"))
     if old_d.get("toolchain") != new_d.get("toolchain"):
         raise RuntimeError("protected_kernels_toml_toolchain_modified")
-    if old_d.get("cuda_flags", {}).get("forbidden_sass") != new_d.get("cuda_flags", {}).get("forbidden_sass"):
-        raise RuntimeError("protected_forbidden_sass_modified:cuda_flags.forbidden_sass")
-    if old_d.get("cpu_flags", {}).get("isa") != new_d.get("cpu_flags", {}).get("isa"):
-        raise RuntimeError("protected_cpu_isa_flags_modified:cpu_flags.isa")
+    for section, keys in (
+        ("cuda_flags", ("common", "forbidden_sass", "arch_overrides")),
+        ("cpu_flags", ("common", "isa", "forbidden_isa")),
+    ):
+        old_sec = old_d.get(section, {})
+        new_sec = new_d.get(section, {})
+        for k in keys:
+            if old_sec.get(k) != new_sec.get(k):
+                raise RuntimeError(f"protected_kernels_toml_modified:{section}.{k}")
     for grp in ("kernels", "cuda_kernels", "cpu_kernels"):
         old_g = old_d.get(grp, {})
         new_g = new_d.get(grp, {})
         for kname, old_spec in old_g.items():
-            if isinstance(old_spec, dict) and "forbidden_sass" in old_spec:
-                new_spec = new_g.get(kname, {})
-                if not isinstance(new_spec, dict) or new_spec.get("forbidden_sass") != old_spec.get("forbidden_sass"):
-                    raise RuntimeError(f"protected_forbidden_sass_modified:{grp}.{kname}")
+            if not isinstance(old_spec, dict):
+                continue
+            new_spec = new_g.get(kname, {})
+            for field in ("forbidden_sass", "expected_isa", "require_simd"):
+                if field in old_spec:
+                    if not isinstance(new_spec, dict) or new_spec.get(field) != old_spec.get(field):
+                        raise RuntimeError(f"protected_kernel_audit_field_modified:{grp}.{kname}.{field}")
 
 
 def _validate_staged_diff(
@@ -737,18 +833,33 @@ def _validate_staged_diff(
     owned_files: list[str],
     phase: str,
     allow_test_edit: bool,
+    other_active_owned: list[str] | None = None,
 ) -> list[str]:
     """Fail-closed Anti-Goodhart inspection of staged candidate diff before building or committing."""
-    raw_out = _git(scratch, "diff", "--cached", "--raw").stdout
+    # `--no-renames -z` eliminates Git rename-detection (`R080\told\tnew`) and C-quoting bypasses!
+    raw_out = _git(scratch, "diff", "--cached", "--raw", "--no-renames", "-z").stdout
+    tokens = raw_out.split("\x00")
     changed: list[str] = []
-    for line in raw_out.splitlines():
-        if not line.strip():
+    idx = 0
+    while idx < len(tokens):
+        meta = tokens[idx]
+        idx += 1
+        if not meta:
             continue
-        meta, path_part = line.split("\t", 1)
+        if idx >= len(tokens):
+            raise RuntimeError("malformed_git_diff_raw_record")
+        path_raw = tokens[idx]
+        idx += 1
         modes = meta.lstrip(":").split()
-        if len(modes) >= 2 and (modes[0] == "120000" or modes[1] == "120000"):
-            raise RuntimeError(f"symlink_forbidden_in_candidate:{path_part}")
-        changed.append(path_part.strip())
+        if len(modes) >= 2:
+            if modes[0] == "120000" or modes[1] == "120000":
+                raise RuntimeError(f"symlink_forbidden_in_candidate:{path_raw}")
+            if modes[0] == "160000" or modes[1] == "160000":
+                raise RuntimeError(f"gitlink_forbidden_in_candidate:{path_raw}")
+        norm = _normalize_repo_rel_path(path_raw)
+        if norm is None:
+            raise RuntimeError(f"invalid_path_in_candidate:{path_raw}")
+        changed.append(norm)
 
     if not changed:
         raise RuntimeError("empty_diff")
@@ -762,13 +873,19 @@ def _validate_staged_diff(
         bad_own = [f for f in changed if not _path_matches_owned(f, owned_files)]
         if bad_own:
             raise RuntimeError(f"unowned_file_modified:{','.join(bad_own)}")
+    elif other_active_owned:
+        bad_conflict = [f for f in changed if any(_paths_overlap(f, o) for o in other_active_owned)]
+        if bad_conflict:
+            raise RuntimeError(f"conflict_with_other_lane_owned_files:{','.join(bad_conflict)}")
+
+    # Enforce kernels.toml toolchain/flag/audit integrity across ALL phases (including macro_lhf).
+    if "kernels.toml" in changed:
+        _check_kernels_toml_integrity(main_repo, scratch)
 
     if phase == "micro_sol":
         bad_cfg = [f for f in changed if f in MICRO_PHASE_LOCKED_FILES]
         if bad_cfg:
             raise RuntimeError(f"micro_phase_locked_config:{','.join(bad_cfg)}")
-        if "kernels.toml" in changed:
-            _check_kernels_toml_integrity(main_repo, scratch)
 
     return changed
 
@@ -793,19 +910,20 @@ def _build_and_gen_bundle(
         build_cmd += ["--machine", str(machine)]
         gen_cmd += ["--machine", str(machine)]
 
-    for step_name, cmd in (("build.py", build_cmd), ("gen.py", gen_cmd)):
-        proc = subprocess.run(
-            cmd,
-            cwd=str(work_repo),
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            check=False,
-            timeout=600,
-        )
-        if proc.returncode != 0:
-            raise RuntimeError(f"{step_name}_failed_rc_{proc.returncode}:{(proc.stderr or proc.stdout)[-400:]}")
+    # 1. Run `build.py` FIRST and statically audit compiled `.cubin`/`.ptxas.log`/`.sass` & `.so`
+    #    BEFORE invoking `gen.py` (which imports candidate-owned `scripts/gen/ops_*.py`).
+    proc_build = subprocess.run(
+        build_cmd,
+        cwd=str(work_repo),
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        check=False,
+        timeout=600,
+    )
+    if proc_build.returncode != 0:
+        raise RuntimeError(f"build.py_failed_rc_{proc_build.returncode}:{(proc_build.stderr or proc_build.stdout)[-400:]}")
 
     src_manifest = work_repo / "artifacts" / "manifests" / target_key / f"{profile}.json"
     src_kernels = work_repo / "artifacts" / "kernels" / target_key
@@ -814,41 +932,65 @@ def _build_and_gen_bundle(
         ptxas_dir = work_repo / "build" / target_key
         forbid_pats: list[str] = []
         kt_cfg: dict[str, Any] = {}
-        kt_path = main_repo / "kernels.toml"
+        # Read candidate `kernels.toml` (already verified against Trusted-Main integrity rules)
+        # so newly added CPU kernels' audit declarations are also enforced.
+        kt_path = work_repo / "kernels.toml" if (work_repo / "kernels.toml").is_file() else (main_repo / "kernels.toml")
         if kt_path.is_file():
             kt_cfg = tomllib.loads(kt_path.read_text(encoding="utf-8"))
             fs_map = kt_cfg.get("cuda_flags", {}).get("forbidden_sass", {})
             g_arch = target_key.split("-", 1)[0]
             forbid_pats = list(fs_map.get(g_arch) or fs_map.get(g_arch.rstrip("af")) or [])
-        if ptxas_dir.is_dir():
-            for log_p in sorted(ptxas_dir.glob("*.ptxas.log")):
-                sass_p = log_p.with_name(log_p.name.removesuffix(".ptxas.log") + ".sass")
-                sass_txt = sass_p.read_text(encoding="utf-8", errors="replace") if sass_p.is_file() else ""
-                audit = audit_ptxas_and_sass(
-                    ptxas_log=log_p.read_text(encoding="utf-8", errors="replace"),
-                    sass_text=sass_txt,
-                    forbidden_sass=forbid_pats if sass_txt else None,
-                )
-                if not audit["pass"]:
-                    raise RuntimeError(f"static_audit_failed:{log_p.name}:{audit['violations'][0]['code']}")
-        if runtime == "kaze-edge" and src_kernels.is_dir() and shutil.which("nm") and shutil.which("objdump"):
-            c_isa = target_key.split("-", 1)[1] if "-" in target_key else None
-            cpu_kernels_cfg = kt_cfg.get("cpu_kernels", {}) if isinstance(kt_cfg, dict) else {}
-            cpu_forbid_map = kt_cfg.get("cpu_flags", {}).get("forbidden_isa", {}) if isinstance(kt_cfg, dict) else {}
-            default_forbid_isa: list[str] = list(cpu_forbid_map.get(c_isa or "", []))
-            # Prevent SIGILL on non-AVX512 x86_64 targets even when forbidden_isa is not explicitly configured.
-            if c_isa in ("scalar", "avx2", "avx_vnni") and not default_forbid_isa:
-                default_forbid_isa = [r"\bzmm\d+\b"]
-            for so_p in sorted(src_kernels.glob("*.so")):
-                kspec = cpu_kernels_cfg.get(so_p.stem, {})
-                # Enforce ABI export + zero heap/thread leaks + forbidden_isa on every .so;
-                # only enforce strict specialized expected_isa when explicitly opted in per kernel.
-                req_isa = str(kspec.get("expected_isa", "")).strip() or None
-                if req_isa is None and kspec.get("require_simd") is True and c_isa and c_isa != "scalar":
-                    req_isa = c_isa
-                cpu_audit = audit_cpu_so_file(so_p, expected_isa=req_isa, forbidden_isa=default_forbid_isa or None)
-                if not cpu_audit["pass"]:
-                    raise RuntimeError(f"static_audit_cpu_failed:{so_p.name}:{cpu_audit['violations'][0]['code']}")
+        cubin_files = sorted(src_kernels.glob("*.cubin")) if src_kernels.is_dir() else []
+        ptxas_logs = sorted(ptxas_dir.glob("*.ptxas.log")) if ptxas_dir.is_dir() else []
+        if cubin_files and not ptxas_logs and ptxas_dir.is_dir():
+            raise RuntimeError("static_audit_failed:missing_ptxas_logs_for_cubins")
+        for log_p in ptxas_logs:
+            sass_p = log_p.with_name(log_p.name.removesuffix(".ptxas.log") + ".sass")
+            sass_txt = sass_p.read_text(encoding="utf-8", errors="replace") if sass_p.is_file() else ""
+            audit = audit_ptxas_and_sass(
+                ptxas_log=log_p.read_text(encoding="utf-8", errors="replace"),
+                sass_text=sass_txt,
+                forbidden_sass=forbid_pats or None,
+            )
+            if not audit["pass"]:
+                raise RuntimeError(f"static_audit_failed:{log_p.name}:{audit['violations'][0]['code']}")
+        if runtime == "kaze-edge" and src_kernels.is_dir():
+            so_files = sorted(src_kernels.glob("*.so"))
+            if so_files:
+                if not shutil.which("nm") or not shutil.which("objdump"):
+                    raise RuntimeError("static_audit_cpu_failed:missing_nm_or_objdump")
+                c_isa = target_key.split("-", 1)[1] if "-" in target_key else None
+                cpu_kernels_cfg = kt_cfg.get("cpu_kernels", {}) if isinstance(kt_cfg, dict) else {}
+                cpu_forbid_map = kt_cfg.get("cpu_flags", {}).get("forbidden_isa", {}) if isinstance(kt_cfg, dict) else {}
+                default_forbid_isa: list[str] = list(cpu_forbid_map.get(c_isa or "", []))
+                # Prevent SIGILL on non-AVX512 x86_64 targets even when forbidden_isa is not explicitly configured.
+                if c_isa in ("scalar", "avx2", "avx_vnni") and not default_forbid_isa:
+                    default_forbid_isa = [r"\bzmm\d+\b"]
+                for so_p in so_files:
+                    kspec = cpu_kernels_cfg.get(so_p.stem, {})
+                    # Enforce ABI export + zero heap/thread leaks + forbidden_isa on every .so;
+                    # explicit `expected_isa` stays strict, while `require_simd = true` checks the
+                    # base SIMD vector family (so float/BF16 kernels don't falsely demand INT8 VNNI).
+                    req_isa = str(kspec.get("expected_isa", "")).strip() or None
+                    if req_isa is None and kspec.get("require_simd") is True and c_isa and c_isa != "scalar":
+                        req_isa = _REQUIRE_SIMD_BASE_FAMILY.get(c_isa, c_isa)
+                    cpu_audit = audit_cpu_so_file(so_p, expected_isa=req_isa, forbidden_isa=default_forbid_isa or None)
+                    if not cpu_audit["pass"]:
+                        raise RuntimeError(f"static_audit_cpu_failed:{so_p.name}:{cpu_audit['violations'][0]['code']}")
+
+    # 2. Run `gen.py` AFTER static audit completes.
+    proc_gen = subprocess.run(
+        gen_cmd,
+        cwd=str(work_repo),
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        check=False,
+        timeout=600,
+    )
+    if proc_gen.returncode != 0:
+        raise RuntimeError(f"gen.py_failed_rc_{proc_gen.returncode}:{(proc_gen.stderr or proc_gen.stdout)[-400:]}")
 
     if not src_manifest.is_file():
         raise RuntimeError(f"missing_generated_manifest:{src_manifest}")
@@ -963,6 +1105,8 @@ def land_next(
     repo = resolve_main_repo(repo)
     run_dir = resolve_run_dir(repo, run_id)
     if background:
+        if dry_run:
+            raise RuntimeError("`campaign land --bg` cannot be combined with read-only `--dry-run`.")
         log_path = run_dir / "logs" / f"land_bg_{time.time_ns()}_{os.getpid()}.log"
         kit_root = str(Path(__file__).resolve().parent.parent)
         env = strip_lease_env()
@@ -970,17 +1114,18 @@ def land_next(
         cmd = [sys.executable, "-m", "kaze_kit.cli", "campaign", "land", "--repo", str(repo)]
         if allow_test_edit:
             cmd.append("--allow-test-edit")
-        if dry_run:
-            cmd.append("--dry-run")
         if run_id:
             cmd += ["--run-id", run_id]
         popen_kwargs: dict[str, Any] = {}
         if os.name == "posix":
             popen_kwargs["start_new_session"] = True
-        with log_path.open("w", encoding="utf-8") as lf:
-            proc = subprocess.Popen(cmd, cwd=str(repo), env=env, stdout=lf, stderr=subprocess.STDOUT, **popen_kwargs)
         with _state_lock(repo):
             st_bg = json.loads((run_dir / "state.json").read_text(encoding="utf-8"))
+            existing_pid = st_bg.get("bg_land_pid")
+            if existing_pid is not None and _pid_alive(int(existing_pid)):
+                return {"started_background": False, "already_running": True, "pid": int(existing_pid)}
+            with log_path.open("w", encoding="utf-8") as lf:
+                proc = subprocess.Popen(cmd, cwd=str(repo), env=env, stdout=lf, stderr=subprocess.STDOUT, **popen_kwargs)
             st_bg["bg_land_pid"] = proc.pid
             st_bg["updated_at"] = utc_now()
             atomic_write_json(run_dir / "state.json", st_bg)
@@ -989,6 +1134,27 @@ def land_next(
     # Auto-heal any prior crashed landing before acquiring lock
     _reconcile_unlocked(repo, run_dir)
 
+    try:
+        return _land_next_sync(repo, run_dir, allow_test_edit=allow_test_edit, dry_run=dry_run)
+    finally:
+        if not dry_run:
+            try:
+                with _state_lock(repo):
+                    st_fin = json.loads((run_dir / "state.json").read_text(encoding="utf-8"))
+                    if st_fin.get("bg_land_pid") == os.getpid():
+                        st_fin.pop("bg_land_pid", None)
+                        st_fin["updated_at"] = utc_now()
+                        atomic_write_json(run_dir / "state.json", st_fin)
+            except Exception:
+                pass
+
+
+def _land_next_sync(
+    repo: Path,
+    run_dir: Path,
+    allow_test_edit: bool = False,
+    dry_run: bool = False,
+) -> dict[str, Any]:
     with _land_lock(repo):
         with _state_lock(repo):
             config = json.loads((run_dir / "config.json").read_text(encoding="utf-8"))
@@ -1000,6 +1166,12 @@ def land_next(
             lane = item["lane"]
             cand_sha = item["sha"]
             lane_info = dict(state["lanes"][lane])
+            other_active_owned = [
+                f
+                for lname, linfo in state.get("lanes", {}).items()
+                if lname != lane and linfo.get("status") == "active"
+                for f in linfo.get("owned_files", [])
+            ]
             main_sha = state["main_sha"]
             baseline_sha = state["baseline_sha"]
             phase = state.get("phase", "micro_sol")
@@ -1063,6 +1235,7 @@ def land_next(
                 owned_files=list(lane_info.get("owned_files", [])),
                 phase=phase,
                 allow_test_edit=allow_test_edit,
+                other_active_owned=other_active_owned,
             )
 
             # Strictly read-only dry-run: NEVER commit, merge, or mutate state.json / HISTORY.md!
@@ -1178,6 +1351,7 @@ def land_next(
 
             _git(repo, "fetch", "-q", str(scratch), new_sha)
             _git(repo, "merge", "--ff-only", "-q", "FETCH_HEAD")
+            merged_main = True
 
             if cand_bundle_tmp.is_dir():
                 final_bundle = run_dir / "bundles" / new_sha[:12]
@@ -1245,6 +1419,15 @@ def land_next(
         except Exception as exc:
             duration_s = time.monotonic() - t0
             reason = str(exc)
+            if locals().get("merged_main"):
+                # `git merge --ff-only` ALREADY advanced `main`: NEVER destroy `pending_land` WAL
+                # or mark the landed commit rejected — let `_reconcile_unlocked` heal idempotently!
+                return {
+                    "landed": True,
+                    "wal_pending_recovery": True,
+                    "post_merge_warning": reason,
+                    "duration_s": round(duration_s, 2),
+                }
             if not dry_run:
                 with _state_lock(repo):
                     latest = json.loads((run_dir / "state.json").read_text(encoding="utf-8"))

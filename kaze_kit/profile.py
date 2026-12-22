@@ -41,7 +41,8 @@ FORBIDDEN_CPU_SYMBOLS = (
 )
 
 SIMD_MNEMONIC_PATTERNS: dict[str, re.Pattern[str]] = {
-    "avx2": re.compile(r"\b(vfmadd\w*|vpdp\w*|vmulps|vaddps|vmovdqu|ymm\d+)\b"),
+    # Require 256-bit `ymm` register operands so scalar `vfmadd231ss %xmm...` never spoofs AVX2.
+    "avx2": re.compile(r"\bymm\d+\b"),
     "avx_vnni": re.compile(r"\b(vpdpbusd|vpdpbusds|vpdpwssd|vpdpwssds)\b"),
     "avx512": re.compile(r"\bzmm\d+\b"),
     "avx512_vnni": re.compile(r"\b(vpdpbusd|vpdpbusds|vpdpwssd|vpdpwssds)\b.*\bzmm\d+\b"),
@@ -50,10 +51,16 @@ SIMD_MNEMONIC_PATTERNS: dict[str, re.Pattern[str]] = {
     "neon": re.compile(r"\b(fmla|sdot|udot|usdot|bfmmla|bfdot|smmla|ummla|usmmla)\b|\bv\d+\.(?:16b|[248][bhsd])\b"),
     "dotprod": re.compile(r"\b(sdot|udot|usdot|sudot)\b"),
     "bf16": re.compile(r"\b(bfmmla|bfdot|bfmlalb|bfmlalt)\b"),
-    "i8mm": re.compile(r"\b(smmla|ummla|usmmla|usdot)\b"),
-    "sve": re.compile(r"\b(z\d+\.[bhsd]|ptrue|whilel[to])\b"),
+    "i8mm": re.compile(r"\b(smmla|ummla|usmmla|usdot|sudot)\b"),
+    "sve": re.compile(r"\b(z\d+\.[bhsdq]|ptrue|whilel(?:t|o|e|s))\b"),
+    # Genuine SVE2 instructions only (excluding plain SVE1 `z0.s`/`ptrue` and plain NEON `sdot`/`bfmmla`).
     "sve2": re.compile(
-        r"\b(z\d+\.[bhsd]|ptrue|whilel[to]|sqrdmlah|mlalb|mlalt|smmla|ummla|usmmla|bfmmla|bfdot|sdot|udot|usdot)\b"
+        r"\b(?:"
+        r"(?:s|u|f|sqd|sqrd)(?:mlalb|mlalt|mlslb|mlslt)"
+        r"|(?:s|u)(?:aba|abalb|abalt|qxtunb|qxtunt|qxtnb|qxtnt|mullb|mullt|adclb|adclt|sbclb|sbclt|hadd|rhadd|hsub)"
+        r"|sqdmulh|sqrdmulh|sqrdmlah|sqrdmlsh|match|nmatch|histcnt|histseg|bdep|bext|bgrp|pmullb|pmullt|eor3|bcax|bsl1n|bsl2n|nbsl|xar"
+        r")\b.*\bz\d+\.[bhsdq]\b"
+        r"|\b(?:smmla|ummla|usmmla)\b.*\bz\d+\.[bhsdq]\b"
     ),
 }
 
@@ -157,11 +164,14 @@ def audit_ptxas_and_sass(
                     {"code": "REG_LIMIT_EXCEEDED", "kernel": cur_kernel, "detail": f"regs={cur_rec['regs']} > {max_regs}"}
                 )
 
-    for pat in forbidden_sass or []:
-        rx = re.compile(pat)
-        hits = rx.findall(sass_text)
-        if hits:
-            violations.append({"code": "FORBIDDEN_SASS", "pattern": pat, "count": len(hits), "sample": hits[:5]})
+    if forbidden_sass and not sass_text.strip():
+        violations.append({"code": "EMPTY_SASS_INPUT", "detail": "forbidden_sass rules require non-empty SASS disassembly."})
+    else:
+        for pat in forbidden_sass or []:
+            rx = re.compile(pat)
+            hits = rx.findall(sass_text)
+            if hits:
+                violations.append({"code": "FORBIDDEN_SASS", "pattern": pat, "count": len(hits), "sample": hits[:5]})
 
     return {"pass": len(violations) == 0, "kernels": kernels, "violations": violations}
 
@@ -191,17 +201,27 @@ def audit_cpu_so_text(
         if sym in undefined:
             violations.append({"code": "FORBIDDEN_HOT_PATH_SYMBOL", "symbol": sym})
 
-    # Preserve ALL columns from cols[2:] (mnemonic AND operands like z0.s / zmm0 / v0.4s!)
+    if not objdump_output.strip():
+        violations.append({"code": "EMPTY_OBJDUMP", "detail": "objdump disassembly output is empty."})
+
+    # Preserve ALL columns from cols[2:] (mnemonic AND operands like z0.s / zmm0 / v0.4s),
+    # stripping trailing `# ...` comments and `<symbol>` annotations so symbol names cannot spoof mnemonics.
     inst_lines = []
     for line in objdump_output.splitlines():
         if "\t" in line:
             cols = line.split("\t")
             if len(cols) >= 3:
-                inst_lines.append(" ".join(c.strip() for c in cols[2:] if c.strip()))
+                raw_inst = " ".join(c.strip() for c in cols[2:] if c.strip())
+                raw_inst = re.sub(r"\s*#.*$", "", raw_inst)
+                raw_inst = re.sub(r"<[^>]*>", "", raw_inst).strip()
+                if raw_inst:
+                    inst_lines.append(raw_inst)
     inst_blob = "\n".join(inst_lines) if inst_lines else objdump_output
 
-    if expected_isa and expected_isa in SIMD_MNEMONIC_PATTERNS:
-        if not SIMD_MNEMONIC_PATTERNS[expected_isa].search(inst_blob):
+    if expected_isa:
+        if expected_isa not in SIMD_MNEMONIC_PATTERNS:
+            violations.append({"code": "UNKNOWN_EXPECTED_ISA", "expected_isa": expected_isa})
+        elif not SIMD_MNEMONIC_PATTERNS[expected_isa].search(inst_blob):
             violations.append({"code": "NO_EXPECTED_SIMD", "expected_isa": expected_isa})
 
     for pat in forbidden_isa or []:

@@ -31,6 +31,7 @@ from .campaign import (
 )
 from .doctor import run_doctor
 from .gate import (
+    GateVerdict,
     run_g0_static,
     run_g1_unit,
     run_g2_fast_correctness,
@@ -38,7 +39,7 @@ from .gate import (
     run_g5_milestone,
     run_record_anchor,
 )
-from .lock import EXIT_BUSY, parse_gpu_ids, peek_locks, resolve_main_repo, run_with_lease
+from .lock import EXIT_BUSY, GpuSelectionError, parse_gpu_ids, peek_locks, resolve_main_repo, run_with_lease
 from .profile import (
     audit_cpu_so_file,
     audit_ptxas_and_sass,
@@ -143,11 +144,13 @@ def build_parser() -> argparse.ArgumentParser:
     g0.add_argument("--kernels", type=Path, required=True)
     g0.add_argument("--mode", choices=("dev", "release"), default="dev")
     g0.add_argument("--profile", default=None)
+    g0.add_argument("--gpu", help="Ordered logical-to-physical device mapping for edge verification")
 
     g1 = g_sub.add_parser("g1", help="G1: L0 unit tests under tests/unit/")
     g1.add_argument("--repo", type=Path, default=Path("."))
     g1.add_argument("--gpu", default="0")
     g1.add_argument("--cpu-only", action="store_true")
+    g1.add_argument("--kernels", type=Path, help="Compiled target directory for L0 operator tests")
 
     ga = g_sub.add_parser("record-anchor", help="Record frozen Golden Anchor logits into .kaze/anchor/")
     ga.add_argument("--repo", type=Path, default=Path("."))
@@ -403,7 +406,17 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: Sequence[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
+    try:
+        return _dispatch(args)
+    except GpuSelectionError as exc:
+        if args.cmd == "gate":
+            _emit(GateVerdict(args.gate_cmd.upper(), False, f"invalid_gpu:{exc}", 0.0).to_dict())
+            return 1
+        sys.stderr.write(f"Invalid GPU selection: {exc}\n")
+        return 2
 
+
+def _dispatch(args: argparse.Namespace) -> int:
     if args.cmd == "detect":
         _emit(detect_runtime(args.repo, runtime_override=args.runtime).to_dict())
         return 0
@@ -447,9 +460,10 @@ def main(argv: Sequence[str] | None = None) -> int:
                 _req_repo_path(repo_root, args.kernels),
                 check_mode=args.mode,
                 profile=args.profile,
+                gpu=args.gpu,
             )
         elif args.gate_cmd == "g1":
-            v = run_g1_unit(repo_root, gpu=args.gpu, cpu_only=args.cpu_only)
+            v = run_g1_unit(repo_root, gpu=args.gpu, cpu_only=args.cpu_only, kernels_dir=_resolve_repo_path(repo_root, args.kernels))
         elif args.gate_cmd == "record-anchor":
             out_dir = _resolve_repo_path(repo_root, args.out) if args.out else (main_repo / KAZE_DIR / ANCHOR_SUBDIR)
             assert out_dir is not None

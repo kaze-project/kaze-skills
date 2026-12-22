@@ -67,6 +67,7 @@ from kaze_kit.lock import (  # noqa: E402
     parse_gpu_ids,
     peek_locks,
     run_with_lease,
+    visible_gpu_selectors,
 )
 from kaze_kit.profile import (  # noqa: E402
     _query_sqlite_union_active_ns,
@@ -89,7 +90,45 @@ from kaze_kit.trace import (  # noqa: E402
 )
 
 
-class TestAdaptersAndDoctor(unittest.TestCase):
+class _OfflineDeviceCase(unittest.TestCase):
+    def setUp(self) -> None:
+        # Locking tests use ordinal names across subprocesses without opening a CUDA device.
+        self.enterContext(patch.dict(os.environ, {"CUDA_VISIBLE_DEVICES": "0,1"}))
+
+
+class TestAdaptersAndDoctor(_OfflineDeviceCase):
+    def test_doctor_skips_device_locks_on_cpu_only_hosts(self) -> None:
+        with tempfile.TemporaryDirectory() as td, patch.dict(os.environ, {"CUDA_VISIBLE_DEVICES": ""}):
+            repo = Path(td)
+            (repo / "model.toml").write_text('[model]\nruntime = "kaze-core"\n', encoding="utf-8")
+            info = run_doctor(repo, skip_gpu=True)
+            self.assertTrue(info["gpu"]["skipped"])
+            self.assertFalse(any(Path(lock).name.startswith("gpu") for lock in info["locks"]))
+            with self.assertRaises(ValueError):
+                with acquire_lease(repo, [0]):
+                    self.fail("no visible GPU can be leased")
+
+    def test_unavailable_gpu_has_a_machine_readable_gate_failure(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td)
+            (repo / "model.toml").write_text('[model]\nruntime = "kaze-edge"\n', encoding="utf-8")
+            (repo / "tests" / "unit").mkdir(parents=True)
+            for cmd in (["gate", "g1"], ["lock", "--peek"]):
+                result = subprocess.run(
+                    [sys.executable, "-B", "-m", "kaze_kit", *cmd, "--repo", td, "--gpu", "0"],
+                    cwd=REPO_ROOT, env={**os.environ, "CUDA_VISIBLE_DEVICES": ""}, text=True,
+                    capture_output=True, check=False, timeout=10,
+                )
+                self.assertNotIn("Traceback", result.stderr)
+                if cmd[0] == "gate":
+                    self.assertEqual(result.returncode, 1)
+                    item = json.loads(result.stdout)
+                    self.assertFalse(item["passed"])
+                    self.assertTrue(item["reason"].startswith("invalid_gpu:"))
+                else:
+                    self.assertEqual(result.returncode, 2)
+                    self.assertIn("Invalid GPU selection", result.stderr)
+
     def test_detect_runtime_from_model_toml(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             p = Path(td)
@@ -145,14 +184,21 @@ class TestAdaptersAndDoctor(unittest.TestCase):
             e_wl = edge.cmd_workload_from_trace(p / "m.json", p / "traces", p / "workloads" / "serve.toml")
             for tok in ("workload", "--manifest", "--trace", "--out", "--json"):
                 self.assertIn(tok, e_wl)
+            bound = edge.cmd_workload_from_trace(p / "m.json", p / "traces", p / "serve.toml",
+                                                  spec_tokens=p / "ids.json", gpu="1,0")
+            self.assertEqual(bound[bound.index("--spec-tokens") + 1], str(p / "ids.json"))
+            self.assertEqual(bound[bound.index("--gpu") + 1], "1,0")
             self.assertIn("--check-abi", edge.cmd_verify(p / "m.json", p / "k"))
             self.assertNotIn("--check-abi", edge.cmd_verify(p / "m.json", None))
+            verify_gpu = edge.cmd_verify(p / "m.json", p / "k", gpu="1,0")
+            self.assertEqual(verify_gpu[verify_gpu.index("--gpu") + 1], "1,0")
+            self.assertNotIn("--gpu", core.cmd_verify(p / "m.json", p / "k", gpu="1,0"))
             with self.assertRaises(ValueError):
                 edge._weight_args([p / "w1", p / "w2", p / "w3"])
             e_multi_gpu = edge.cmd_bench_compare(
-                p / "a.json", p / "b.json", p / "ka", p / "kb", p / "serve.toml", [p / "w1"], gpu="0,1"
+                p / "a.json", p / "b.json", p / "ka", p / "kb", p / "serve.toml", [p / "w1"], gpu="1,0"
             )
-            self.assertEqual(e_multi_gpu[e_multi_gpu.index("--gpu") + 1], "0,1")
+            self.assertEqual(e_multi_gpu[e_multi_gpu.index("--gpu") + 1], "1,0")
             e_rec = edge.cmd_test_logits_record(p / "m.json", p / "k", [p / "w1", p / "w2"], p / "anc")
             self.assertIn("--json", e_rec)
             self.assertIn("--draft-weights", e_rec)
@@ -234,11 +280,33 @@ class TestAdaptersAndDoctor(unittest.TestCase):
                     self.assertEqual(tier, expected_tier, f"flags={flags_str!r} -> got {tier}, expected {expected_tier}")
 
 
-class TestLockAndCrossProcessMutualExclusion(unittest.TestCase):
+class TestLockAndCrossProcessMutualExclusion(_OfflineDeviceCase):
+    def test_visible_devices_keep_order_and_stop_at_the_first_invalid_selector(self) -> None:
+        with patch.dict(os.environ, {"CUDA_VISIBLE_DEVICES": "GPU-abcd,2,-1,3"}):
+            self.assertEqual(visible_gpu_selectors([1, 0]), ["2", "GPU-abcd"])
+            with self.assertRaises(ValueError):
+                visible_gpu_selectors([3])
+        with patch.dict(os.environ, {"CUDA_VISIBLE_DEVICES": "2,02"}), self.assertRaises(ValueError):
+            visible_gpu_selectors([0, 1])
+        with patch.dict(os.environ, {"CUDA_VISIBLE_DEVICES": ""}):
+            self.assertEqual(visible_gpu_selectors([]), [])
+            with self.assertRaises(ValueError):
+                visible_gpu_selectors([0])
+        with patch.dict(os.environ, {"CUDA_VISIBLE_DEVICES": "2,4"}), patch(
+            "kaze_kit.calibrate.query_nvidia_smi", side_effect=RuntimeError("probe reached"),
+        ) as query:
+            with self.assertRaisesRegex(RuntimeError, "probe reached"):
+                cli_main(["calibrate", "--gpu", "1", "--out", "unused"])
+            query.assert_called_once_with("4")
+
     def test_gpu_ids_reentrant_and_order_inversion_guard(self) -> None:
-        self.assertEqual(parse_gpu_ids("2,0,2"), [0, 2])
-        self.assertEqual(format_gpu_spec([2, 0]), "0,2")
-        with tempfile.TemporaryDirectory() as td:
+        self.assertEqual(parse_gpu_ids("2,0"), [2, 0])
+        self.assertEqual(format_gpu_spec([2, 0]), "2,0")
+        for spec in ["2,0,2", "0,,1", "1,", "-1", "0_0", 2**32, [], [False], [2, 2]]:
+            with self.subTest(spec=spec), self.assertRaises(ValueError):
+                parse_gpu_ids(spec)
+        # Reentrancy needs an initially free lock, even while a live GPU gate holds its lease.
+        with tempfile.TemporaryDirectory() as td, patch("kaze_kit.lock._host_lock_dir", return_value=Path(td) / "host"):
             p = Path(td)
             self.assertTrue(peek_locks(p, [0], host_bench=True)["free"])
             with acquire_lease(p, [0], host_bench=True):
@@ -574,7 +642,7 @@ class TestLockAndCrossProcessMutualExclusion(unittest.TestCase):
                 self.assertEqual(cm.exception.errno, errno.ENOSPC)
 
 
-class TestGatesAntiGoodhartV1Contract(unittest.TestCase):
+class TestGatesAntiGoodhartV1Contract(_OfflineDeviceCase):
     def test_bench_compare_anti_goodhart_fail_closed_v1(self) -> None:
         # Adversarial NaN / Inf / empty dict / missing ref+cand must NEVER fail-open
         for bad_payload in (
@@ -760,6 +828,19 @@ class TestGatesAntiGoodhartV1Contract(unittest.TestCase):
             (p / "tests" / "unit" / "test_script_only.py").write_text("print('direct-ok')\n", encoding="utf-8")
             v_g1 = run_g1_unit(p, cpu_only=True)
             self.assertTrue(v_g1.passed, v_g1.reason)
+            unit = p / "tests" / "unit" / "test_script_only.py"
+            unit.write_text(
+                "import os\nassert os.environ['CUDA_VISIBLE_DEVICES'] == '4,2'\n"
+                "assert os.environ['KAZE_CPU_ONLY'] == '0'\n"
+                f"assert os.environ['KAZE_KERNELS_DIR'] == {str(p.resolve())!r}\n"
+            )
+            with patch.dict(os.environ, {"CUDA_VISIBLE_DEVICES": "2,4", "KAZE_CPU_ONLY": "1"}):
+                masked = run_g1_unit(p, gpu="1,0", kernels_dir=p)
+                self.assertTrue(masked.passed, masked.details)
+                self.assertEqual(masked.details["visible_devices"], ["4", "2"])
+                self.assertTrue(any(path.endswith("gpu4.lock") for path in peek_locks(p, [1])["checked"]))
+                with self.assertRaises(ValueError):
+                    run_g1_unit(p, gpu="2")
 
     def test_run_g0_static_forwards_kernels_flag(self) -> None:
         class _FakeAdapter:
@@ -777,7 +858,6 @@ class TestGatesAntiGoodhartV1Contract(unittest.TestCase):
             captured = p / "captured_args.json"
             (p / "scripts" / "check.py").write_text(
                 "import json, pathlib, sys\n"
-                "# supports --repo-root --manifest --kernels\n"
                 f"pathlib.Path({str(captured)!r}).write_text(json.dumps(sys.argv[1:]), encoding='utf-8')\n",
                 encoding="utf-8",
             )
@@ -786,11 +866,14 @@ class TestGatesAntiGoodhartV1Contract(unittest.TestCase):
             custom_kernels = p / "custom_kernels"
             custom_kernels.mkdir()
 
-            v = run_g0_static(p, _FakeAdapter(), manifest, custom_kernels)  # type: ignore[arg-type]
+            v = run_g0_static(p, _FakeAdapter(), manifest, custom_kernels, gpu="1,0", profile="serve")  # type: ignore[arg-type]
             self.assertTrue(v.passed, v.reason)
             argv = json.loads(captured.read_text(encoding="utf-8"))
-            self.assertIn("--kernels", argv)
+            self.assertEqual(argv[argv.index("--repo-root") + 1], str(p.resolve()))
+            self.assertEqual(argv[argv.index("--manifest") + 1], str(manifest.resolve()))
             self.assertEqual(argv[argv.index("--kernels") + 1], str(custom_kernels.resolve()))
+            self.assertEqual(argv[argv.index("--gpu") + 1], "1,0")
+            self.assertEqual(argv[argv.index("--profile") + 1], "serve")
 
             # When kernels_dir does not exist, --kernels must NOT be forwarded.
             captured.unlink()
@@ -1261,12 +1344,12 @@ class TestProfileAndTrace(unittest.TestCase):
             self.assertTrue(check_deliverables(d, "optimize")["pass"])
 
 
-class TestCampaignRealLandingWalAndSecurity(unittest.TestCase):
+class TestCampaignRealLandingWalAndSecurity(_OfflineDeviceCase):
     def _init_git_repo(self, root: Path) -> None:
         subprocess.run(["git", "init", "-q"], cwd=str(root), check=True)
         subprocess.run(["git", "config", "user.email", "test@kaze.local"], cwd=str(root), check=True)
         subprocess.run(["git", "config", "user.name", "Kaze Test"], cwd=str(root), check=True)
-        (root / "model.toml").write_text('[model]\nname = "demo"\nruntime = "kaze-core"\n', encoding="utf-8")
+        (root / "model.toml").write_text('[model]\nname = "demo"\nruntime = "kaze-core"\n[targets]\ndefault_arch = "fixture"\n', encoding="utf-8")
         (root / "workloads").mkdir()
         (root / "workloads" / "serve.toml").write_text("samples = 16\n", encoding="utf-8")
         (root / "workloads" / "guard.toml").write_text("samples = 16\n", encoding="utf-8")
@@ -1274,14 +1357,14 @@ class TestCampaignRealLandingWalAndSecurity(unittest.TestCase):
         (root / "scripts" / "_common.py").write_text("VERSION = 1\n", encoding="utf-8")
         (root / "scripts" / "build.py").write_text(
             "from pathlib import Path\n"
-            "Path('artifacts/kernels/sm_120a').mkdir(parents=True, exist_ok=True)\n"
-            "Path('artifacts/kernels/sm_120a/k.cubin').write_bytes(b'bin')\n",
+            "Path('artifacts/kernels/fixture').mkdir(parents=True, exist_ok=True)\n"
+            "Path('artifacts/kernels/fixture/k.cubin').write_bytes(b'bin')\n",
             encoding="utf-8",
         )
         (root / "scripts" / "gen.py").write_text(
             "from pathlib import Path\n"
-            "Path('artifacts/manifests/sm_120a').mkdir(parents=True, exist_ok=True)\n"
-            "Path('artifacts/manifests/sm_120a/serve.json').write_text('{\"schema_version\":7}\\n', encoding='utf-8')\n",
+            "Path('artifacts/manifests/fixture').mkdir(parents=True, exist_ok=True)\n"
+            "Path('artifacts/manifests/fixture/serve.json').write_text('{\"schema_version\":7}\\n', encoding='utf-8')\n",
             encoding="utf-8",
         )
         (root / "scripts" / "check.py").write_text("print('[PASS]')\n", encoding="utf-8")

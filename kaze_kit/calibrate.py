@@ -32,6 +32,10 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 
+if not __package__:  # Preserve the direct script entry point.
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from kaze_kit.lock import visible_gpu_selectors
+
 HERE = Path(__file__).resolve().parent
 MICROBENCH_DIR = HERE / "microbench"
 
@@ -63,7 +67,7 @@ def _fallback_smi_info() -> dict:
     }
 
 
-def query_nvidia_smi(gpu: int) -> dict:
+def query_nvidia_smi(gpu: int | str) -> dict:
     fields = [
         "name",
         "compute_cap",
@@ -182,7 +186,7 @@ def compile_microbench(
 
 def sample_tdp_clock(
     burn_cmd: list[str],
-    gpu: int,
+    gpu: int | str,
     env: dict[str, str],
     burn_source: str,
     *,
@@ -563,21 +567,21 @@ def add_calibrate_args(ap: argparse.ArgumentParser) -> None:
 
 def run_calibrate(args: argparse.Namespace) -> int:
 
-    smi = query_nvidia_smi(args.gpu)
+    selector = visible_gpu_selectors([args.gpu])[0]
+    smi = query_nvidia_smi(selector)
     has_smi = bool(smi.pop("nvidia_smi_available", True))
     sm_arch = smi["sm_arch"]
     gn, gk = (int(x) for x in args.gemm_nk.split(","))
     child_env = {
         **os.environ,
-        "CUDA_DEVICE_ORDER": "PCI_BUS_ID",
-        "CUDA_VISIBLE_DEVICES": str(args.gpu),
+        "CUDA_VISIBLE_DEVICES": selector,
     }
 
     locked = False
     if args.lock_clock > 0:
         if has_smi:
             try:
-                lr = run(["nvidia-smi", "-i", str(args.gpu), "-lgc", f"{args.lock_clock},{args.lock_clock}"], timeout=30)
+                lr = run(["nvidia-smi", "-i", selector, "-lgc", f"{args.lock_clock},{args.lock_clock}"], timeout=30)
                 if lr.returncode == 0:
                     locked = True
                 else:
@@ -681,7 +685,7 @@ def run_calibrate(args: argparse.Namespace) -> int:
                 try:
                     cand_tdp = sample_tdp_clock(
                         [str(gm_bin), "--gpu", "0", "--n", str(gn), "--k", str(gk), "--burn-ms", str(args.burn_ms)],
-                        args.gpu,
+                        selector,
                         child_env,
                         "cublasLt_tensor_core",
                         poll_nvidia_smi=can_poll_clocks,
@@ -701,7 +705,7 @@ def run_calibrate(args: argparse.Namespace) -> int:
             if tdp_data is None:
                 tdp_data = sample_tdp_clock(
                     [str(ma_bin), "--gpu", "0", "--burn-ms", str(args.burn_ms)],
-                    args.gpu,
+                    selector,
                     child_env,
                     "fp32_fma",
                     poll_nvidia_smi=can_poll_clocks,
@@ -808,7 +812,7 @@ def run_calibrate(args: argparse.Namespace) -> int:
     finally:
         if locked:
             try:
-                run(["nvidia-smi", "-i", str(args.gpu), "-rgc"], timeout=30)
+                run(["nvidia-smi", "-i", selector, "-rgc"], timeout=30)
             except (OSError, subprocess.TimeoutExpired):
                 pass
 

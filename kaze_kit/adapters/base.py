@@ -91,8 +91,11 @@ class RuntimeAdapter(ABC):
         manifest: Path,
         trace_dir: Path,
         out_path: Path,
+        *,
+        spec_tokens: Path | None = None,
+        gpu: int | str | None = None,
     ) -> list[str]:
-        return [
+        cmd = [
             self.resolve_binary(),
             "workload",
             "--manifest",
@@ -104,6 +107,13 @@ class RuntimeAdapter(ABC):
             "--json",
             *self._machine_args(),
         ]
+        if spec_tokens is not None:
+            if self.runtime_name != "kaze-edge":
+                raise ValueError("--spec-tokens requires kaze-edge")
+            cmd += ["--spec-tokens", str(spec_tokens)]
+        if gpu is not None and self.runtime_name == "kaze-edge":
+            cmd += ["--gpu", self._gpu_arg(gpu)]
+        return cmd
 
     def cmd_contract(self) -> list[str]:
         return [self.resolve_binary(), "contract", "--json"]
@@ -121,8 +131,11 @@ class RuntimeAdapter(ABC):
         manifest: Path,
         kernels_dir: Path | None = None,
         check_abi: bool = True,
+        gpu: int | str | None = None,
     ) -> list[str]:
         cmd = [self.resolve_binary(), "verify", str(manifest), "--json", *self._machine_args()]
+        if gpu is not None and self.runtime_name == "kaze-edge":
+            cmd += ["--gpu", self._gpu_arg(gpu)]
         if kernels_dir is not None:
             cmd += ["--kernels", str(kernels_dir)]
             if check_abi:

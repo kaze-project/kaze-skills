@@ -21,7 +21,7 @@ from typing import Any
 from . import KAZE_DIR, MACHINE_FILE
 from .adapters import get_adapter
 from .adapters.base import RuntimeAdapter
-from .lock import acquire_lease, parse_gpu_ids, resolve_main_repo
+from .lock import acquire_lease, format_gpu_spec, parse_gpu_ids, resolve_main_repo, visible_gpu_selectors
 
 ALLOWED_INVARIANT_STATUSES = frozenset({"pass", "not_applicable"})
 
@@ -362,26 +362,32 @@ def run_g0_static(
     check_script: Path | None = None,
     profile: str | None = None,
     require_check_script: bool = False,
+    gpu: int | str | None = None,
 ) -> GateVerdict:
     t0 = time.monotonic()
     chk = check_script or (repo / "scripts" / "check.py")
     if require_check_script and not chk.is_file():
         return GateVerdict("G0", False, f"missing_check_script:{chk}", time.monotonic() - t0)
     if chk.is_file():
-        chk_text = chk.read_text(encoding="utf-8", errors="replace")
         chk_args = [str(chk), "--mode", check_mode, "--no-verify"]
-        if "--repo-root" in chk_text:
+        # The edge template exposes a fixed CLI. Only core packages vary in
+        # which optional flags they accept.
+        edge = adapter.runtime_name == "kaze-edge"
+        core_script = "" if edge else chk.read_text(encoding="utf-8", errors="replace")
+        if edge or "--repo-root" in core_script:
             chk_args += ["--repo-root", str(repo.resolve())]
-        if "--manifest" in chk_text and manifest.is_file():
+        if edge or ("--manifest" in core_script and manifest.is_file()):
             chk_args += ["--manifest", str(manifest.resolve())]
-        if "--kernels" in chk_text and kernels_dir.exists():
+        if kernels_dir.is_dir() and (edge or "--kernels" in core_script):
             chk_args += ["--kernels", str(kernels_dir.resolve())]
-        if profile and "--profile" in chk_text:
+        if profile and (edge or "--profile" in core_script):
             chk_args += ["--profile", profile]
-        if adapter.runtime_name == "kaze-edge":
+        if edge:
             machine = resolve_main_repo(repo) / KAZE_DIR / MACHINE_FILE
             if machine.is_file():
                 chk_args += ["--machine", str(machine)]
+            if gpu is not None:
+                chk_args += ["--gpu", format_gpu_spec(gpu)]
         proc = _run_py(repo, chk_args, timeout=300)
         if proc.returncode != 0:
             return GateVerdict(
@@ -392,7 +398,7 @@ def run_g0_static(
                 {"stderr": proc.stderr[-2000:], "stdout": proc.stdout[-2000:]},
             )
 
-    res = adapter.run_json(adapter.cmd_verify(manifest, kernels_dir, check_abi=True), timeout=120)
+    res = adapter.run_json(adapter.cmd_verify(manifest, kernels_dir, check_abi=True, gpu=gpu), timeout=120)
     if res.returncode != 0 or not _verify_payload_ok(res.parsed):
         mismatches = (res.parsed or {}).get("abi_mismatches", [])
         reason = (
@@ -414,6 +420,7 @@ def run_g1_unit(
     repo: Path,
     gpu: int | str = 0,
     cpu_only: bool = False,
+    kernels_dir: Path | None = None,
 ) -> GateVerdict:
     """Run L0 operator unit test suite under `tests/unit/` (works with or without pytest)."""
     t0 = time.monotonic()
@@ -421,7 +428,13 @@ def run_g1_unit(
     if not unit_dir.is_dir():
         return GateVerdict("G1", False, "missing_tests_unit_dir", time.monotonic() - t0)
 
-    extra_env = {"KAZE_CPU_ONLY": "1"} if cpu_only else None
+    gpu_ids = [] if cpu_only else parse_gpu_ids(gpu)
+    selectors = visible_gpu_selectors(gpu_ids)
+    extra_env = {"CUDA_VISIBLE_DEVICES": ",".join(selectors), "KAZE_CPU_ONLY": "1" if cpu_only else "0"}
+    if kernels_dir is not None:
+        if not kernels_dir.is_dir():
+            return GateVerdict("G1", False, f"missing_kernels_dir:{kernels_dir}", time.monotonic() - t0)
+        extra_env["KAZE_KERNELS_DIR"] = str(kernels_dir.resolve())
 
     def _run_direct_scripts() -> tuple[int, str, str]:
         test_files = sorted(unit_dir.glob("test_*.py"))
@@ -443,7 +456,7 @@ def run_g1_unit(
         return 0, "\n".join(outs), "\n".join(errs)
 
     def _exec() -> tuple[int, str, str]:
-        has_pytest = _run_py(repo, ["-c", "import pytest"], timeout=30).returncode == 0
+        has_pytest = _run_py(repo, ["-c", "import pytest"], timeout=30, extra_env=extra_env).returncode == 0
         if has_pytest:
             proc = _run_py(repo, ["-m", "pytest", "-q", str(unit_dir)], timeout=600, extra_env=extra_env)
             # pytest returns exit code 5 when standalone script tests contain no `def test_*` functions.
@@ -455,7 +468,7 @@ def run_g1_unit(
     if cpu_only:
         rc, stdout, stderr = _exec()
     else:
-        with acquire_lease(repo, parse_gpu_ids(gpu), host_bench=False):
+        with acquire_lease(repo, gpu_ids, host_bench=False):
             rc, stdout, stderr = _exec()
     ok = rc == 0
     return GateVerdict(
@@ -463,7 +476,7 @@ def run_g1_unit(
         ok,
         "g1_pass" if ok else f"unit_failed_rc_{rc}",
         time.monotonic() - t0,
-        {"stdout": stdout[-2000:], "stderr": stderr[-1500:]},
+        {"stdout": stdout[-2000:], "stderr": stderr[-1500:], "gpu_ids": gpu_ids, "visible_devices": selectors},
     )
 
 

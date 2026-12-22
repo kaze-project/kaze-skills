@@ -42,8 +42,8 @@ PARENT_LEASE_ENV = "KAZE_KIT_PARENT_LEASE"
 EXIT_BUSY = 75
 _WAIT_IDLE_POLL_S = 2.0
 
-_HOST_GPU_LOCK_RE = re.compile(r"^kaze-gpu(\d+)\.lock$")
-_REPO_GPU_LOCK_RE = re.compile(r"^gpu(\d+)\.lock$")
+_GPU_SELECTOR_RE = re.compile(r"[0-9]+|(?:GPU|MIG)-[A-Za-z0-9/-]+")
+_GPU_LOCK_RE = re.compile(r"^(kaze-)?gpu([0-9]+|(?:GPU|MIG)-[A-Za-z0-9_-]+)\.lock$")
 _LEASE_ID_RE = re.compile(r"^[0-9a-f]{16}$")
 
 # Process-local thread-owned re-entrancy table (`key -> (owner_tid, count)`).
@@ -62,28 +62,47 @@ def strip_lease_env(env: dict[str, str] | None = None) -> dict[str, str]:
     return out
 
 
+class GpuSelectionError(ValueError):
+    """The requested CUDA ordinals cannot be mapped to visible devices."""
+
+
 def parse_gpu_ids(spec: str | int | list[int]) -> list[int]:
-    if isinstance(spec, bool):
-        raise ValueError("GPU specification must not be boolean")
-    if isinstance(spec, int):
-        if spec < 0:
-            raise ValueError(f"GPU ordinal must be >= 0, got {spec}")
-        return [spec]
-    if isinstance(spec, list):
-        ids = [int(x) for x in spec]
-        if not ids or any(v < 0 for v in ids):
-            raise ValueError(f"Invalid GPU ordinal list: {spec}")
-        return sorted(set(ids))
-    parts = [p.strip() for p in str(spec).split(",") if p.strip()]
-    if not parts:
-        raise ValueError("Empty GPU specification")
-    ids = []
-    for p in parts:
-        val = int(p)
-        if val < 0:
-            raise ValueError(f"GPU ordinal must be >= 0, got {val}")
-        ids.append(val)
-    return sorted(set(ids))
+    """Preserve logical-to-visible device order. Only lock acquisition sorts."""
+    if isinstance(spec, str):
+        parts = [p.strip() for p in spec.split(",")]
+        if not all(re.fullmatch(r"\+?[0-9]+", p) for p in parts):
+            raise GpuSelectionError(f"Invalid GPU specification: {spec!r}")
+        ids = [int(p) for p in parts]
+    else:
+        ids = list(spec) if isinstance(spec, list) else [spec]
+    if not ids or any(type(v) is not int or not 0 <= v < 2**32 for v in ids):
+        raise GpuSelectionError(f"Invalid GPU ordinal list: {spec!r}")
+    if len(set(ids)) != len(ids):
+        raise GpuSelectionError(f"Duplicate GPU ordinal in {spec!r}")
+    return ids
+
+
+def visible_gpu_selectors(gpu_ids: list[int]) -> list[str]:
+    """Map ordered runtime ordinals through an inherited CUDA visibility mask."""
+    if not gpu_ids:
+        return []
+    gpu_ids = parse_gpu_ids(gpu_ids)
+    mask = os.environ.get("CUDA_VISIBLE_DEVICES")
+    if mask is None:
+        return [str(g) for g in gpu_ids]
+    visible: list[str] = []
+    for item in mask.split(","):
+        selector = item.strip()
+        if not _GPU_SELECTOR_RE.fullmatch(selector):
+            break
+        if selector.isdecimal():
+            selector = str(int(selector))
+        if selector in visible:
+            raise GpuSelectionError(f"Duplicate device in CUDA_VISIBLE_DEVICES={mask!r}")
+        visible.append(selector)
+    if max(gpu_ids) >= len(visible):
+        raise GpuSelectionError(f"GPU selection {gpu_ids} outside CUDA_VISIBLE_DEVICES={mask!r}")
+    return [visible[g] for g in gpu_ids]
 
 
 def format_gpu_spec(gpu: str | int | list[int]) -> str:
@@ -186,12 +205,12 @@ def _touch_lockfile(path: Path) -> None:
 def _lock_sort_key(path: Path) -> tuple[int, int, int, str]:
     """Global host-wide canonical lock order: GPU locks (host then repo, by ordinal) < host_bench < other."""
     name = path.name
-    m_host = _HOST_GPU_LOCK_RE.match(name)
-    if m_host and path.parent == _host_lock_dir():
-        return (0, int(m_host.group(1)), 0, str(path))
-    m_repo = _REPO_GPU_LOCK_RE.match(name)
-    if m_repo:
-        return (0, int(m_repo.group(1)), 1, str(path))
+    match = _GPU_LOCK_RE.fullmatch(name)
+    if match:
+        selector = match.group(2)
+        host = match.group(1) and path.parent == _host_lock_dir()
+        ordinal = int(selector) if selector.isdecimal() else 2**32
+        return (0, ordinal, 0 if host else 1, str(path))
     if name == "host_bench.lock":
         return (1, 0, 0, str(path))
     return (2, 0, 0, str(path))
@@ -204,7 +223,8 @@ def ensure_lockfiles(repo: Path, gpu_ids: list[int], host_bench: bool = True) ->
     lock_dir.mkdir(parents=True, exist_ok=True)
     tmp_dir = _host_lock_dir()
     paths: list[Path] = []
-    for gid in sorted(set(gpu_ids)):
+    for selector in set(visible_gpu_selectors(gpu_ids)):
+        gid = selector.replace("/", "_")
         for p in (tmp_dir / f"kaze-gpu{gid}.lock", lock_dir / f"gpu{gid}.lock"):
             _touch_lockfile(p)
             paths.append(p)
@@ -603,7 +623,7 @@ def query_gpu_processes(gpu_ids: list[int]) -> dict[str, Any]:
     """Fail-closed query of external compute processes scoped strictly to `gpu_ids`."""
     cmd = ["nvidia-smi"]
     if gpu_ids:
-        cmd += ["-i", ",".join(str(g) for g in gpu_ids)]
+        cmd += ["-i", ",".join(visible_gpu_selectors(gpu_ids))]
     cmd += [
         "--query-compute-apps=gpu_uuid,pid,process_name,used_memory",
         "--format=csv,noheader,nounits",

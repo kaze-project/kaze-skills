@@ -17,7 +17,7 @@ except ImportError:  # pragma: no cover - Windows fallback
 
 from . import CONTROL_PLANE_MIN_VERSION, HW_PROFILE_FILE, KAZE_DIR, MACHINE_FILE
 from .adapters import detect_runtime, get_adapter
-from .lock import ensure_lockfiles, parse_buddyinfo_2mib_mib, parse_gpu_ids, query_gpu_processes, resolve_main_repo
+from .lock import ensure_lockfiles, parse_buddyinfo_2mib_mib, parse_gpu_ids, query_gpu_processes, resolve_main_repo, visible_gpu_selectors
 
 
 def _check_git_clean(repo: Path) -> dict[str, Any]:
@@ -59,8 +59,12 @@ def _detect_is_uma(
     if machine_toml.is_file():
         try:
             m = tomllib.loads(machine_toml.read_text(encoding="utf-8"))
-            if isinstance(m.get("gpu", {}).get("integrated"), bool):
-                return bool(m["gpu"]["integrated"])
+            primary = m.get("gpu", {})
+            inventory = {primary.get("index", 0): primary}
+            inventory.update({g["index"]: g for g in m.get("gpus", [])})
+            selected = primary if gpu_id is None else inventory.get(gpu_id, {})
+            if isinstance(selected.get("integrated"), bool):
+                return selected["integrated"]
         except Exception:
             pass
     if hw_profile_json.is_file():
@@ -74,7 +78,7 @@ def _detect_is_uma(
         try:
             cmd = ["nvidia-smi"]
             if gpu_id is not None:
-                cmd += ["-i", str(gpu_id)]
+                cmd += ["-i", visible_gpu_selectors([gpu_id])[0]]
             cmd += ["--query-gpu=memory.total", "--format=csv,noheader,nounits"]
             proc = subprocess.run(
                 cmd,
@@ -302,7 +306,8 @@ def run_doctor(
         warnings.append(f"Runtime binary `{det.binary}` not found in PATH or {adapter.env_binary_var}.")
 
     # 2. Pre-create canonical lock inodes on primary repo
-    locks = ensure_lockfiles(main_repo, gpu_ids, host_bench=True)
+    lock_ids = [] if skip_gpu and os.environ.get("CUDA_VISIBLE_DEVICES", "0").strip() in ("", "-1") else gpu_ids
+    locks = ensure_lockfiles(main_repo, lock_ids, host_bench=True)
 
     # 3. Git (current worktree) & shared workspace state (primary repo fallback for worktrees/lanes)
     git_info = _check_git_clean(repo)

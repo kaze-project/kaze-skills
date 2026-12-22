@@ -45,7 +45,7 @@ from .lock import (
     resolve_main_repo,
     strip_lease_env,
 )
-from .profile import audit_cpu_so_file, audit_ptxas_and_sass
+from .profile import SIMD_BASE_FAMILY, audit_cpu_so_file, audit_ptxas_and_sass
 
 # Protected harness, workload & build-infrastructure paths that optimization lanes cannot silently edit.
 TRUSTED_MAIN_PATHS = (
@@ -359,20 +359,7 @@ def _path_matches_owned(rel_posix: str, owned_files: list[str]) -> bool:
     return False
 
 
-_REQUIRE_SIMD_BASE_FAMILY: dict[str, str] = {
-    "avx2": "avx2",
-    "avx_vnni": "avx2",
-    "avx512": "avx512",
-    "avx512_vnni": "avx512",
-    "avx512_bf16": "avx512",
-    "amx": "avx512",
-    "neon": "neon",
-    "dotprod": "neon",
-    "bf16": "neon",
-    "i8mm": "neon",
-    "sve": "sve",
-    "sve2": "sve",
-}
+_REQUIRE_SIMD_BASE_FAMILY: dict[str, str] = SIMD_BASE_FAMILY
 
 
 def recommended_max_gpu_lanes(
@@ -1033,7 +1020,7 @@ def _build_clean_ref_bundle(main_repo: Path, run_dir: Path, main_sha: str, confi
 
 
 def _reconcile_unlocked(repo: Path, run_dir: Path) -> dict[str, Any]:
-    """Recover crashed `land_tmp`, orphan `cand_*` bundles, stale `landing` items, and `pending_land` WAL."""
+    """Recover crashed `land_tmp`, `pending_land` WAL (preserving matching cand bundle), stale `landing` items, and orphan bundles."""
     info = {"cleaned_abandoned_scratch": False, "healed_pending_land": False, "reset_stale_landing": 0}
     try:
         with _land_lock(repo, nonblocking=True):
@@ -1042,12 +1029,8 @@ def _reconcile_unlocked(repo: Path, run_dir: Path) -> dict[str, Any]:
                     if p.exists():
                         _rmtree_force(p)
                         info["cleaned_abandoned_scratch"] = True
-            bundles_dir = run_dir / "bundles"
-            if bundles_dir.is_dir():
-                for p in list(bundles_dir.glob("cand_*")) + list(bundles_dir.glob(".tmp_*")):
-                    _rmtree_force(p)
-                    info["cleaned_abandoned_scratch"] = True
 
+            bundles_dir = run_dir / "bundles"
             with _state_lock(repo):
                 state = json.loads((run_dir / "state.json").read_text(encoding="utf-8"))
                 changed = False
@@ -1055,10 +1038,37 @@ def _reconcile_unlocked(repo: Path, run_dir: Path) -> dict[str, Any]:
                 head_sha = _git(repo, "rev-parse", "HEAD").stdout.strip()
                 if isinstance(pending, dict):
                     if head_sha == pending.get("new_sha"):
-                        # Crash happened right after `merge --ff-only`; idempotently finalize state!
+                        # Crash happened right after `merge --ff-only`; promote matching bundle BEFORE orphan cleanup!
+                        cand_sha = str(pending.get("cand_sha") or "")
+                        cand_bundle_name = pending.get("cand_bundle")
+                        cand_bundle_path: Path | None = None
+                        if isinstance(cand_bundle_name, str) and cand_bundle_name and "/" not in cand_bundle_name and "\\" not in cand_bundle_name:
+                            cp = bundles_dir / cand_bundle_name
+                            if cp.is_dir() and (cp / ".complete").is_file():
+                                cand_bundle_path = cp
+                        if cand_bundle_path is None and cand_sha and bundles_dir.is_dir():
+                            for cp in sorted(bundles_dir.glob(f"cand_{cand_sha[:12]}_*")):
+                                if cp.is_dir() and (cp / ".complete").is_file():
+                                    cand_bundle_path = cp
+                                    break
+                        if cand_bundle_path is not None:
+                            final_bundle = bundles_dir / head_sha[:12]
+                            if not (final_bundle / ".complete").is_file():
+                                if final_bundle.exists():
+                                    _rmtree_force(final_bundle)
+                                os.replace(cand_bundle_path, final_bundle)
+                                _set_pointer(bundles_dir, "current", "CURRENT_BUNDLE", head_sha[:12])
+                                _prune_old_bundles(run_dir, str(state.get("baseline_sha", head_sha)), head_sha)
+
+                        allow_nw = bool(pending.get("allow_neutral_warm", False))
                         state["main_sha"] = head_sha
                         state["landed_count"] = int(state.get("landed_count", 0)) + 1
                         state["consecutive_empty_epochs"] = 0
+                        state["consecutive_neutral_warm"] = (
+                            int(state.get("consecutive_neutral_warm", 0)) + 1 if allow_nw else 0
+                        )
+                        if isinstance(pending.get("new_cum_factor"), (int, float)) and not isinstance(pending.get("new_cum_factor"), bool):
+                            state["cumulative_serve_factor"] = round(float(pending["new_cum_factor"]), 6)
                         lane = pending.get("lane")
                         if lane in state.get("lanes", {}):
                             state["lanes"][lane]["last_landed_sha"] = pending.get("cand_sha")
@@ -1066,6 +1076,62 @@ def _reconcile_unlocked(repo: Path, run_dir: Path) -> dict[str, Any]:
                             if q.get("id") == pending.get("id"):
                                 q["status"] = "landed"
                                 q["landed_sha"] = head_sha
+                                q.pop("landing_pid", None)
+
+                        # Idempotently recover `events.jsonl` entry if missing.
+                        ev_path = run_dir / "events.jsonl"
+                        pid_id = pending.get("id")
+                        already_logged = any(
+                            e.get("event") == "land_pass" and e.get("id") == pid_id for e in read_jsonl(ev_path)
+                        )
+                        dur_s = float(pending.get("duration_s", 0.0) or 0.0)
+                        serve_delta_val = (
+                            float(pending["serve_delta_val"])
+                            if isinstance(pending.get("serve_delta_val"), (int, float))
+                            and not isinstance(pending.get("serve_delta_val"), bool)
+                            else 0.0
+                        )
+                        if not already_logged:
+                            append_jsonl(
+                                ev_path,
+                                {
+                                    "ts": utc_now(),
+                                    "event": "land_pass",
+                                    "id": pid_id,
+                                    "lane": lane,
+                                    "sha": head_sha,
+                                    "delta_pct": serve_delta_val,
+                                    "duration_s": round(dur_s, 2),
+                                    "allow_neutral_warm": allow_nw,
+                                    "allow_test_edit": bool(pending.get("allow_test_edit", False)),
+                                    "summary": str(pending.get("summary", "")),
+                                    "wal_recovered": True,
+                                },
+                            )
+                        state["median_land_min"] = _recompute_median_land_min(
+                            run_dir, float(state.get("median_land_min", 3.0))
+                        )
+
+                        # Idempotently recover `HISTORY.md` row if missing.
+                        hist_path = run_dir / "HISTORY.md"
+                        hist_text = hist_path.read_text(encoding="utf-8", errors="replace") if hist_path.is_file() else ""
+                        if f"`{head_sha[:10]}`" not in hist_text:
+                            serve_delta_str = str(
+                                pending.get("serve_delta_str")
+                                or (
+                                    f"{serve_delta_val:+.2f}%"
+                                    if isinstance(pending.get("serve_delta_val"), (int, float))
+                                    and not isinstance(pending.get("serve_delta_val"), bool)
+                                    else "-"
+                                )
+                            )
+                            guard_delta_str = str(pending.get("guard_delta_str") or "-")
+                            flags_str = str(pending.get("flags_str") or ("neutral-warm" if allow_nw else "-"))
+                            with hist_path.open("a", encoding="utf-8") as hfh:
+                                hfh.write(
+                                    f"| {state['landed_count']} | `{head_sha[:10]}` | `{lane}` | {pending.get('summary', '')} | "
+                                    f"{serve_delta_str} | {guard_delta_str} | {dur_s:.1f}s | `{flags_str}` | LANDED |\n"
+                                )
                         info["healed_pending_land"] = True
                     else:
                         for q in state.get("queue", []):
@@ -1089,6 +1155,12 @@ def _reconcile_unlocked(repo: Path, run_dir: Path) -> dict[str, Any]:
                 if changed:
                     state["updated_at"] = utc_now()
                     atomic_write_json(run_dir / "state.json", state)
+
+            # Clean remaining orphan `cand_*` and `.tmp_*` bundles AFTER WAL promotion.
+            if bundles_dir.is_dir():
+                for p in list(bundles_dir.glob("cand_*")) + list(bundles_dir.glob(".tmp_*")):
+                    _rmtree_force(p)
+                    info["cleaned_abandoned_scratch"] = True
     except BlockingIOError:
         pass
     return info
@@ -1336,8 +1408,16 @@ def _land_next_sync(
             serve_delta_str = f"{sd:+.2f}%" if isinstance(sd, (int, float)) else "-"
             guard_delta_str = f"{gd:+.2f}%" if isinstance(gd, (int, float)) else "-"
             verdict_summary = {"g0": g0.to_dict(), "g2": g2.to_dict(), "g4": g4.to_dict()}
+            flags_list = []
+            if item.get("allow_neutral_warm"):
+                flags_list.append("neutral-warm")
+            if allow_test_edit:
+                flags_list.append("allow-test-edit")
+            if item.get("skip_span"):
+                flags_list.append("skip-span")
+            flags_str = ",".join(flags_list) or "-"
 
-            # Write WAL `pending_land` BEFORE `git merge --ff-only` so crashes mid-merge self-heal!
+            # Write WAL `pending_land` BEFORE `git merge --ff-only` so crashes mid-merge self-heal completely!
             with _state_lock(repo):
                 st_wal = json.loads((run_dir / "state.json").read_text(encoding="utf-8"))
                 st_wal["pending_land"] = {
@@ -1346,6 +1426,15 @@ def _land_next_sync(
                     "cand_sha": cand_sha,
                     "new_sha": new_sha,
                     "summary": item["summary"],
+                    "allow_neutral_warm": bool(item.get("allow_neutral_warm")),
+                    "allow_test_edit": bool(allow_test_edit),
+                    "new_cum_factor": round(new_cum_factor, 6),
+                    "serve_delta_val": serve_delta_val,
+                    "serve_delta_str": serve_delta_str,
+                    "guard_delta_str": guard_delta_str,
+                    "flags_str": flags_str,
+                    "cand_bundle": cand_bundle_tmp.name if cand_bundle_tmp is not None else None,
+                    "duration_s": round(time.monotonic() - t0, 2),
                 }
                 atomic_write_json(run_dir / "state.json", st_wal)
 
@@ -1362,14 +1451,6 @@ def _land_next_sync(
                 _prune_old_bundles(run_dir, baseline_sha, new_sha)
 
             duration_s = time.monotonic() - t0
-            flags_list = []
-            if item.get("allow_neutral_warm"):
-                flags_list.append("neutral-warm")
-            if allow_test_edit:
-                flags_list.append("allow-test-edit")
-            if item.get("skip_span"):
-                flags_list.append("skip-span")
-            flags_str = ",".join(flags_list) or "-"
 
             # Re-read latest `state.json` under `state.lock` to preserve all concurrent submissions/edits!
             with _state_lock(repo):
@@ -1408,13 +1489,17 @@ def _land_next_sync(
                 )
                 latest["median_land_min"] = _recompute_median_land_min(run_dir, float(latest.get("median_land_min", 3.0)))
                 latest["updated_at"] = utc_now()
-                atomic_write_json(run_dir / "state.json", latest)
 
-                with (run_dir / "HISTORY.md").open("a", encoding="utf-8") as hfh:
-                    hfh.write(
-                        f"| {latest['landed_count']} | `{new_sha[:10]}` | `{lane}` | {item['summary']} | "
-                        f"{serve_delta_str} | {guard_delta_str} | {duration_s:.1f}s | `{flags_str}` | LANDED |\n"
-                    )
+                hist_path = run_dir / "HISTORY.md"
+                hist_text = hist_path.read_text(encoding="utf-8", errors="replace") if hist_path.is_file() else ""
+                if f"`{new_sha[:10]}`" not in hist_text:
+                    with hist_path.open("a", encoding="utf-8") as hfh:
+                        hfh.write(
+                            f"| {latest['landed_count']} | `{new_sha[:10]}` | `{lane}` | {item['summary']} | "
+                            f"{serve_delta_str} | {guard_delta_str} | {duration_s:.1f}s | `{flags_str}` | LANDED |\n"
+                        )
+                # Clearing `pending_land` in `state.json` is the final commit point after events.jsonl + HISTORY.md.
+                atomic_write_json(run_dir / "state.json", latest)
             return {"landed": True, "sha": new_sha, "duration_s": round(duration_s, 2), "verdict": verdict_summary}
         except Exception as exc:
             duration_s = time.monotonic() - t0
@@ -1458,7 +1543,8 @@ def _land_next_sync(
                 record_attempt(repo, lane, item["summary"], "rejected", reason, commit_sha=cand_sha, run_id=run_dir.name)
             return {"landed": False, "dry_run": dry_run, "reason": reason, "duration_s": round(duration_s, 2)}
         finally:
-            for p in (scratch, build_tmp, cand_bundle_tmp):
+            cleanup_targets = (scratch, build_tmp) if locals().get("merged_main") else (scratch, build_tmp, cand_bundle_tmp)
+            for p in cleanup_targets:
                 if p is not None and p.exists():
                     try:
                         _rmtree_force(p)

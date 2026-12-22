@@ -5,7 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 
 from .. import KAZE_DIR, MACHINE_FILE
-from ..lock import parse_gpu_ids, resolve_main_repo
+from ..lock import resolve_main_repo
 from .base import RuntimeAdapter
 
 
@@ -17,10 +17,6 @@ class KazeEdgeAdapter(RuntimeAdapter):
     config_filename = "kaze-edge.toml"
     has_cpu_kernels = True
     has_nvme_pack = True
-
-    def _gpu_arg(self, gpu: int | str) -> str:
-        """`kaze-edge` binds multi-GPU placement in manifest arenas and takes primary GPU ordinal."""
-        return str(parse_gpu_ids(gpu)[0])
 
     def _weight_args(self, weights: list[Path]) -> list[str]:
         """`kaze-edge` takes primary `--weights` plus optional `--draft-weights`."""

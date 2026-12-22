@@ -120,7 +120,7 @@ def _probe_cpu_isa() -> tuple[str, list[str]]:
         return "scalar", []
     common = set.intersection(*sets)
     if mach in ("x86_64", "amd64"):
-        avx512_base = {"avx512f", "avx512bw", "avx512vl", "avx512dq"}
+        avx512_base = {"avx512f", "avx512bw", "avx512vl", "avx512dq", "fma", "f16c"}
         avx2_base = {"avx2", "fma", "f16c"}
         detected = [
             f
@@ -141,15 +141,15 @@ def _probe_cpu_isa() -> tuple[str, list[str]]:
             )
             if f in common
         ]
-        if {"amx_tile", "amx_bf16", "amx_int8"} <= common and avx512_base <= common:
+        if (avx512_base | {"avx512_vnni", "avx512_bf16", "amx_tile", "amx_bf16", "amx_int8"}) <= common:
             tier = "amx"
-        elif avx512_base <= common and "avx512_bf16" in common:
+        elif (avx512_base | {"avx512_vnni", "avx512_bf16"}) <= common:
             tier = "avx512_bf16"
-        elif avx512_base <= common and "avx512_vnni" in common:
+        elif (avx512_base | {"avx512_vnni"}) <= common:
             tier = "avx512_vnni"
         elif avx512_base <= common:
             tier = "avx512"
-        elif avx2_base <= common and "avx_vnni" in common:
+        elif (avx2_base | {"avx_vnni"}) <= common:
             tier = "avx_vnni"
         elif avx2_base <= common:
             tier = "avx2"

@@ -236,6 +236,11 @@ def build_parser() -> argparse.ArgumentParser:
     sp_sa.add_argument("--forbid-sass", action="append", default=[])
     sp_sa.add_argument("--cpu-so", type=Path, default=None)
     sp_sa.add_argument("--cpu-isa", default=None)
+    sp_sa.add_argument(
+        "--base-family",
+        action="store_true",
+        help="Audit base SIMD vector width (e.g. sve2->sve, avx512_vnni->avx512) for FP32/auto-vectorized CPU kernels",
+    )
     sp_sa.add_argument("--forbid-isa", action="append", default=[])
 
     sp_ncu = prof_sub.add_parser("ncu-compare", help="Compare two NCU CSV/JSON/.ncu-rep exports")
@@ -256,6 +261,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp_nsys.add_argument("--step-wall-ms", type=float, default=0.0)
     sp_nsys.add_argument("--steps", type=int, default=1)
     sp_nsys.add_argument("--top-k", type=int, default=10, help="Number of top kernels/sync API rows to include (default: 10)")
+    sp_nsys.add_argument("--nvtx-range", default=None, help="Optional NVTX range name filter when inspecting .sqlite captures")
 
     # campaign
     sp_camp = sub.add_parser("campaign", help="Runner-agnostic optimization campaign state & Trusted-Main land")
@@ -566,7 +572,12 @@ def main(argv: Sequence[str] | None = None) -> int:
                 combined["gpu"] = gpu_res
                 combined["pass"] = combined["pass"] and bool(gpu_res["pass"])
             if has_cpu:
-                cpu_res = audit_cpu_so_file(args.cpu_so, expected_isa=args.cpu_isa, forbidden_isa=args.forbid_isa)
+                cpu_res = audit_cpu_so_file(
+                    args.cpu_so,
+                    expected_isa=args.cpu_isa,
+                    forbidden_isa=args.forbid_isa,
+                    base_family=args.base_family,
+                )
                 if not has_gpu:
                     _emit(cpu_res)
                     return 0 if cpu_res["pass"] else 1
@@ -589,7 +600,15 @@ def main(argv: Sequence[str] | None = None) -> int:
                 stats = json.loads(args.stats_json.read_text(encoding="utf-8"))
                 _emit(summarize_nsys_stats(stats))
             elif args.rep:
-                _emit(summarize_nsys_rep_file(args.rep, step_wall_ms=args.step_wall_ms, steps=args.steps, top_k=args.top_k))
+                _emit(
+                    summarize_nsys_rep_file(
+                        args.rep,
+                        step_wall_ms=args.step_wall_ms,
+                        steps=args.steps,
+                        top_k=args.top_k,
+                        nvtx_range=args.nvtx_range,
+                    )
+                )
             elif args.kernel_csv or args.mem_csv or args.api_csv:
                 _emit(
                     parse_nsys_csv_summary(

@@ -10,6 +10,7 @@ Order every check strictly by ascending `Cost / P(catch)`:
    - `<bin> verify <manifest> --kernels artifacts/kernels/<target> --check-abi --json` (collects ALL CUDA & CPU ABI mismatches in 1 offline pass)
    - `kaze-kit profile static-audit` (0 local stack spills, 0 forbidden SASS/ISA, 0 CPU heap/thread leaks)
 2. **G1 · L0 Operator Math & Sanitizers (10–30s)**:
+   - Pin the L0 build with `kaze-kit gate g1 --gpu <ids> --kernels <target_dir>`. Inside the tests, index the restricted device list from zero. Use `--cpu-only` to run just the CPU checks.
    - `tests/unit/` vs pure FP32/FP64 NumPy references (cast quantization scales to FP32 when matching kernel FP32 math; test active slots separately from `line == 0` null slots).
    - Mandatory `compute-sanitizer --tool memcheck`, `--tool synccheck` (catches SMEM WAR races missed by math tests!), and `--tool racecheck` (0 errors).
    - Speculative stochastic sampling kernels must pass Monte Carlo TVD / $\chi^2$ equivalence tests.
@@ -20,6 +21,7 @@ Order every check strictly by ascending `Cost / P(catch)`:
    - `<bin> bench --compare <cand> --workload workloads/serve.toml --screen-first --fail-on-dropped --json`
    - Rejects clear losers after Round 1; passes reuse Round 1 seamlessly into G4 with 0 wasted overhead.
 5. **G4 · Authoritative ABBA + Guard (2–5 min)**:
+   - G4 requires `workloads/guard.toml` by default. Pass `--guard <path>` for a different pinned regression workload. Missing guard data fails the gate.
    - Single-process `serve.toml` (2 rounds) + `guard.toml` (1 round) with Anti-Goodhart assertions (`dropped == 0`, `effective_context == ref`, `effective_seqs == ref`, `vram_static_mib`, isolated `rss_mib`, `load_ms`; fail-closed on missing or non-finite JSON fields).
 6. **G5 · Full Golden Anchor & Built-In L1 Invariants I1–I5 (3–8 min)**:
    - Full `<bin> test logits check` (all anchor prompts) + `<bin> test invariants --json`:

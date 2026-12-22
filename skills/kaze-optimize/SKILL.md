@@ -35,9 +35,14 @@ kaze-kit campaign status
   serving traces exist (`<bin> serve --trace --trace-dir <dir>`), compile
   production-weighted `workloads/serve.toml` via `<bin> workload --manifest <m> --trace <dir> --out workloads/serve.toml --json`
   (verify `fidelity_pct`), commit on `main`, and keep `workloads/guard.toml` locked.
+  For edge traces with speculative rounds, add `--spec-tokens <ids.json>` using
+  representative, shareable IDs. Keep G4's guard file present and independently pinned.
   Otherwise start from the Bringup synthetic `workloads/{serve,guard}.toml`.
 - If no active run exists -> run `kaze-kit campaign init --gpu 0 --hours <H> --weights <w>`
   (creates `.kaze/optimize/runs/<run-id>/` + `current` pointer; never clobbers prior runs).
+- Campaign weight paths resolve from the primary package directory. Keep the ordered GPU
+  list stable across lanes. When `wal_pending_recovery` appears, run `campaign status`
+  and check the bundle pointer and verified revision before submitting another change.
 - If an active run exists -> read `.kaze/optimize/current/handoff.md` and
   `attempts.jsonl` (Dead-Ends Ledger), inspect any `wip/*.patch`, and follow `next_action`.
 

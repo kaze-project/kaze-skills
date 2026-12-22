@@ -3,6 +3,13 @@
 Load this file **only** when `kaze-kit detect` reports `runtime = "kaze-edge"`.
 Always query `kaze-edge contract --json` first for live schema version, builtins, and ABI size.
 
+## Device selection and replay
+
+- Use the same ordered `--gpu` list and `--machine` on edge build, manifest generation, release checks and runtime execution. The first SM selects the bundle directory. Pin each additional distinct SM in `modules.*.arch_sources` and the release lockfile. `--gpu-arch` accepts an ordered list for cross-compilation.
+- A development check requires a generated manifest. Use `--no-verify` for explicit pre-build source checks. G0 performs its own binary verification.
+- For speculative traces add `--spec-tokens <ids.json>` to `kaze-edge workload`. Supply representative, shareable IDs for at least `max(context - K, 1)` positions per scenario. Keep the fixed verification width in `rows` and the ID array in `tokens`. Skip synthetic verification throughput when deciding acceptance or speedup.
+- For vision, use full placeholder spans and patch-major embeddings for dense placeholders that cross chunks. Compare cold and cached logits for repeated images, changed attachments and a following text-only turn.
+
 ## Five-Tier Physical Memory Model
 
 | Tier | Backing | Role |

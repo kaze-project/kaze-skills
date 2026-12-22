@@ -51,6 +51,8 @@ zero-JIT baseline on `main`, ready for `kaze-optimize` and `kaze-explore`.
    # kaze-edge only (host/PCIe/NVMe/CPU-SIMD/VMM tiers):
    kaze-kit lock --gpu 0 -- kaze-edge calibrate --out .kaze/machine.toml --json
    ```
+   For an NVMe tier, add `--nvme-dir <scratch_dir>` to edge calibration. Keep the same
+   ordered `--gpu` selection across calibration, build, generation, verification and runtime.
 5. **10-Second Empirical Probe Rule**: Inspect `config.json`, any bundled
    `modeling_*.py` / architecture reference, and every `*.safetensors` header via a
    heredoc script (exact tensor names, shapes, dtypes, 0- vs 1-indexed layers), then

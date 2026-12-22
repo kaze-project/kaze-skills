@@ -45,6 +45,8 @@ $$
 
 ---
 
+The profiler emits a complete `ops` map per step. A Top-K view changes only display order and length. For exact overlap and NVTX filtering, use the SQLite export. If an active engine lacks a measured ceiling, the report returns `NEEDS_CALIBRATION` and leaves its quantitative estimate unset. Pass `--nvme-dir <scratch_dir>` to edge calibration for NVMe workloads.
+
 ## 3. `kaze-optimize` (Hit the Wall · Monotonic `ff-only` Climb)
 
 ### Two-Stage Workload Calibration: Synthetic Grid -> Production Trace
@@ -54,6 +56,12 @@ Offline benchmarks must track real serving cost without Goodhart drift:
 | --- | --- | --- |
 | **Phase A · Bringup (Synthetic)** | Role-aware `[[sweep]]` grid in `workloads/serve.toml` (Unified: `groups` ladder + heterogeneous `context = [[...]]` + `chunk` mix; PD Prefill-only: `chunk` × multi-context; PD Decode-only: high-`groups` + speculative `rows`). Dual-boundary `guard.toml` (`max_context` AND `max_seqs`/heterogeneous). | Fixed representative `prefill` + low-concurrency `decode` `[[scenarios]]` in `workloads/serve.toml`, strictly ordered by non-decreasing `context * seqs` (zero mid-pass VMM/expert-cache churn); `guard.toml` pinned directly at inclusive `max_context` (`1 <= context <= max_context`). |
 | **Phase B · Optimize (Trace-Derived)** | Capture live Parquet traces (`kaze-core serve --trace --trace-dir <dir>`), compile real-weighted `serve.toml` via `kaze-core workload --manifest <m> --trace <dir>/rank=0 --out workloads/serve.toml --json`, verify `fidelity_pct`, and lock on `main` prior to `campaign init`. | Capture zero-privilege live traces (`kaze-edge serve --trace --trace-dir <dir>` incl. 5-tier VMM/expert-cache/PCIe/NVMe metrics), compile `context * seqs`-sorted real-weighted `serve.toml` via `kaze-edge workload --manifest <m> --trace <dir> --out workloads/serve.toml --json`, and lock on `main`. |
+
+For speculative edge traces, add `--spec-tokens <ids.json>` to the workload command. The JSON array must cover `max(context - K, 1)` tokens for each bucket. The resulting workload includes those IDs. Choose data appropriate for the repository. G4 runs the serving objective and requires a separate guard workload.
+
+Relative weight paths are anchored at campaign initialization against the primary repository. The GPU list preserves the submitted device order. Locks are taken in a canonical order even when the runtime mapping is reversed. Pass the chosen build directory to `kaze-kit gate g1 --kernels <target_dir>`.
+
+If a landing is interrupted, `kaze-kit campaign status` reconciles the pending commit with HEAD. It publishes a complete staged bundle, repairs both the `current` link and `CURRENT_BUNDLE` marker, and records the landing once. Preserve the pending record and artifacts if the bundle is incomplete or HEAD matches neither revision.
 
 Each `kaze-kit campaign init` opens a fresh `.kaze/optimize/runs/<run-id>/` ledger against the current `HEAD` without overwriting prior runs, so you can launch successive campaigns after Bringup, after switching to trace-derived `serve.toml`, across deployment profiles, or after an `explore`/`integrate` PR raises the Roofline—while always gating KL against the same immutable `.kaze/anchor/`.
 

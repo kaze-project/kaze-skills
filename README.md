@@ -17,6 +17,12 @@ Official agent skills and deterministic engineering harness (`kaze-kit`) for the
   - `kaze-kit detect` / `doctor` / `calibrate` / `lock` / `gate` / `campaign` / `explore` / `roofline` / `profile` / `trace`
   - Thin runtime adapters (`kaze_kit/adapters/kaze_core.py`, `kaze_kit/adapters/kaze_edge.py`) targeting the unified 6-Verb JSON Control Plane.
 
+## Running edge gates
+
+Use one ordered `--gpu` selection for build, generation, G0 and execution. Indices refer to the devices visible to the parent process. G1 runs inside its own lease and restricts CUDA visibility to that selection. Use `kaze-kit gate g1 --gpu 0 --kernels <target_dir>` to select a particular build or `--cpu-only` for CPU tests.
+
+Edge campaigns require both serving and guard workloads. For traces containing speculative rounds, pass `--spec-tokens <ids.json>` to `kaze-edge workload`. Use shareable token IDs because the compiler embeds them in the generated TOML. See [the gate and recovery guide](docs/bringup-and-optimize.md).
+
 ## Visual Documentation & Guides (`docs/`)
 
 Human-facing architecture guides and vector diagrams (kept outside `skills/` so agent runs incur zero extra context tokens):

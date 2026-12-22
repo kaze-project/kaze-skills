@@ -108,7 +108,9 @@ Follow [tracks/integrate.md](./tracks/integrate.md):
 2. Replay verified atomic commits in physical dependency order:
    **storage/compression -> speculation/control-flow -> sparsity -> topology/lanes**.
 3. **Cross-Feature Coupling Audit & 4-Way Ablation** (`M0` vs `A` vs `B` vs `A+B`):
-   verify compression preserves `mean_accept_len`, check multi-stream overlap under
+   compute edge `mean_accept_len` as total `spec_accepted_tokens` divided by total
+   `spec_decode_steps`. With missing counts, collect fresh samples before judging acceptance.
+   Verify compression preserves `mean_accept_len`, check multi-stream overlap under
    reduced GEMM traffic, confirm `1 + 1 >= 2` compounding, and verify rollback
    flags restore exact `M0` behavior.
 4. Pass full combined G0–G6 gates, commit `results/integrate/<combo>/{ablation.json, bench.json, eval.json, report.md}`,

@@ -9,6 +9,7 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from unittest.mock import patch
@@ -150,7 +151,7 @@ class TestAdaptersAndDoctor(unittest.TestCase):
             e_multi_gpu = edge.cmd_bench_compare(
                 p / "a.json", p / "b.json", p / "ka", p / "kb", p / "serve.toml", [p / "w1"], gpu="0,1"
             )
-            self.assertEqual(e_multi_gpu[e_multi_gpu.index("--gpu") + 1], "0")
+            self.assertEqual(e_multi_gpu[e_multi_gpu.index("--gpu") + 1], "0,1")
             e_rec = edge.cmd_test_logits_record(p / "m.json", p / "k", [p / "w1", p / "w2"], p / "anc")
             self.assertIn("--json", e_rec)
             self.assertIn("--draft-weights", e_rec)
@@ -196,6 +197,40 @@ class TestAdaptersAndDoctor(unittest.TestCase):
             self.assertTrue(wt_res["ok"])
             self.assertTrue(wt_res["anchor_exists"])
             self.assertIsNotNone(wt_res["hw_profile_json"])
+
+    def test_probe_cpu_isa_x86_64_strict_flags(self) -> None:
+        from kaze_kit.doctor import _probe_cpu_isa
+
+        with tempfile.TemporaryDirectory() as td:
+            cpuinfo = Path(td) / "cpuinfo"
+            real_path = Path
+
+            def _fake_path(arg: str | Path) -> Path:
+                if str(arg) == "/proc/cpuinfo":
+                    return cpuinfo
+                return real_path(arg)
+
+            cases = [
+                # Missing fma & f16c -> must NOT report avx512 (prevents SIGILL with -mfma -mf16c)
+                ("avx512f avx512bw avx512vl avx512dq", "scalar"),
+                # Missing avx512_vnni -> must NOT report avx512_bf16 (prevents SIGILL with -mavx512vnni)
+                ("avx512f avx512bw avx512vl avx512dq fma f16c avx512_bf16", "avx512"),
+                # Missing avx512_vnni/avx512_bf16 -> must NOT report amx
+                ("avx512f avx512bw avx512vl avx512dq fma f16c amx_tile amx_bf16 amx_int8", "avx512"),
+                ("avx512f avx512bw avx512vl avx512dq fma f16c", "avx512"),
+                ("avx512f avx512bw avx512vl avx512dq fma f16c avx512_vnni", "avx512_vnni"),
+                ("avx512f avx512bw avx512vl avx512dq fma f16c avx512_vnni avx512_bf16", "avx512_bf16"),
+                ("avx512f avx512bw avx512vl avx512dq fma f16c avx512_vnni avx512_bf16 amx_tile amx_bf16 amx_int8", "amx"),
+                ("avx2 fma f16c", "avx2"),
+                ("avx2 fma f16c avx_vnni", "avx_vnni"),
+            ]
+            with patch("kaze_kit.doctor.platform.machine", return_value="x86_64"), patch(
+                "kaze_kit.doctor.Path", side_effect=_fake_path
+            ):
+                for flags_str, expected_tier in cases:
+                    cpuinfo.write_text(f"processor\t: 0\nflags\t\t: {flags_str}\n", encoding="utf-8")
+                    tier, _ = _probe_cpu_isa()
+                    self.assertEqual(tier, expected_tier, f"flags={flags_str!r} -> got {tier}, expected {expected_tier}")
 
 
 class TestLockAndCrossProcessMutualExclusion(unittest.TestCase):
@@ -268,6 +303,191 @@ class TestLockAndCrossProcessMutualExclusion(unittest.TestCase):
             with patch("kaze_kit.lock.query_gpu_processes", return_value={"ok": False, "error": "nvidia-smi missing", "processes": []}):
                 rc_err = run_with_lease(p, [sys.executable, "-c", "print('ok')"], [0], wait_timeout=None, wait_idle=True)
                 self.assertEqual(rc_err, EXIT_BUSY)
+
+    def test_nested_lease_no_deadlock_wait_idle_and_thread_exclusion(self) -> None:
+        from kaze_kit.lock import PARENT_LEASE_ENV, strip_lease_env
+
+        # 1) strip_lease_env removes all lease vars including KAZE_KIT_PARENT_LEASE
+        cleaned = strip_lease_env({
+            "KEEP": "1",
+            "KAZE_KIT_GPU_LEASE": "x",
+            "KAZE_KIT_HOST_BENCH_LEASE": "y",
+            PARENT_LEASE_ENV: '{"pid":1}',
+        })
+        self.assertEqual(cleaned, {"KEEP": "1"})
+
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td)
+            env = os.environ.copy()
+            env["PYTHONPATH"] = str(REPO_ROOT)
+
+            # 2) Nested `kaze-kit lock --gpu 0 -- python3 ... acquire_lease(repo, [0], host_bench=True)` MUST NOT deadlock
+            #    AND MUST still acquire uncovered `host_bench.lock`!
+            child_code = (
+                "import pathlib, sys\n"
+                f"sys.path.insert(0, {str(REPO_ROOT)!r})\n"
+                "from kaze_kit.lock import acquire_lease, peek_locks\n"
+                f"repo = pathlib.Path({str(p)!r})\n"
+                "assert peek_locks(repo, [], host_bench=True)['free'], 'host_bench should start free'\n"
+                "with acquire_lease(repo, [0], wait_timeout=0.0):\n"
+                "    with acquire_lease(repo, [0], host_bench=True, wait_timeout=0.0):\n"
+                "        assert not peek_locks(repo, [], host_bench=True)['free'], 'child must acquire host_bench'\n"
+                "assert peek_locks(repo, [], host_bench=True)['free'], 'host_bench must release cleanly'\n"
+                "print('nested_ok')\n"
+            )
+            res = subprocess.run(
+                [sys.executable, "-B", "-m", "kaze_kit.cli", "lock", "--repo", str(p), "--gpu", "0", "--", sys.executable, "-B", "-c", child_code],
+                env=env,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                timeout=15,
+            )
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            self.assertIn("nested_ok", res.stdout)
+            # Private nonce lease file must be unlinked after lock exits
+            self.assertEqual(list((p / ".kaze" / "locks").glob(".lease_*.json")), [])
+
+            # Multi-hop descendant (lock -> sh -> python) also verified via /proc ancestor walk
+            sh_cmd = f"{sys.executable} -B -c \"import pathlib, sys; sys.path.insert(0, {str(REPO_ROOT)!r}); from kaze_kit.lock import acquire_lease; \nwith acquire_lease(pathlib.Path({str(p)!r}), [0], wait_timeout=0.0): print('grandchild_ok')\""
+            res_gc = subprocess.run(
+                [sys.executable, "-B", "-m", "kaze_kit.cli", "lock", "--repo", str(p), "--gpu", "0", "--", "sh", "-c", sh_cmd],
+                env=env,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                timeout=15,
+            )
+            self.assertEqual(res_gc.returncode, 0, res_gc.stdout + res_gc.stderr)
+            self.assertIn("grandchild_ok", res_gc.stdout)
+
+            # Lock-order inversion in child (parent holds GPU 1, child requests [0, 1]) MUST fail closed
+            inv_code = (
+                "import pathlib, sys\n"
+                f"sys.path.insert(0, {str(REPO_ROOT)!r})\n"
+                "from kaze_kit.lock import acquire_lease\n"
+                f"repo = pathlib.Path({str(p)!r})\n"
+                "try:\n"
+                "    with acquire_lease(repo, [0, 1], wait_timeout=0.0):\n"
+                "        sys.exit(1)\n"
+                "except RuntimeError as exc:\n"
+                "    assert 'Lock order inversion' in str(exc)\n"
+                "    print('inversion_caught')\n"
+            )
+            res_inv = subprocess.run(
+                [sys.executable, "-B", "-m", "kaze_kit.cli", "lock", "--repo", str(p), "--gpu", "1", "--", sys.executable, "-B", "-c", inv_code],
+                env=env,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                timeout=15,
+            )
+            self.assertEqual(res_inv.returncode, 0, res_inv.stdout + res_inv.stderr)
+            self.assertIn("inversion_caught", res_inv.stdout)
+
+            # 3) Spoofed KAZE_KIT_PARENT_LEASE env var MUST STILL fail closed with EXIT_BUSY (75)
+            ready = p / "sp_ready"
+            release = p / "sp_release"
+            holder_code = (
+                "import pathlib, sys, time\n"
+                f"sys.path.insert(0, {str(REPO_ROOT)!r})\n"
+                "from kaze_kit.lock import acquire_lease\n"
+                f"repo = pathlib.Path({str(p)!r})\n"
+                "with acquire_lease(repo, [0]):\n"
+                f"    pathlib.Path({str(ready)!r}).write_text('1')\n"
+                "    t0 = time.monotonic()\n"
+                f"    while not pathlib.Path({str(release)!r}).exists() and time.monotonic() - t0 < 15.0:\n"
+                "        time.sleep(0.05)\n"
+            )
+            holder = subprocess.Popen([sys.executable, "-B", "-c", holder_code])
+            try:
+                t0 = time.monotonic()
+                while not ready.exists() and time.monotonic() - t0 < 10.0:
+                    time.sleep(0.05)
+                self.assertTrue(ready.exists())
+                spoof_env = env.copy()
+                spoof_env[PARENT_LEASE_ENV] = json.dumps({
+                    "pid": holder.pid,
+                    "nonce": "forged_nonce",
+                    "locks": [str(p / ".kaze" / "locks" / "gpu0.lock"), "/tmp/kaze-gpu0.lock"],
+                })
+                rc_sp = subprocess.run(
+                    [sys.executable, "-B", "-m", "kaze_kit.cli", "lock", "--repo", str(p), "--gpu", "0", "--wait-timeout", "0", "--", sys.executable, "-c", "print('bad')"],
+                    env=spoof_env,
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    timeout=15,
+                )
+                self.assertEqual(rc_sp.returncode, EXIT_BUSY, rc_sp.stdout + rc_sp.stderr)
+                self.assertNotIn("bad", rc_sp.stdout)
+            finally:
+                release.write_text("1", encoding="utf-8")
+                holder.wait(timeout=10)
+
+            # 4) --wait-idle with wait_timeout=None MUST wait until busy GPU process clears
+            calls = [
+                {"ok": True, "gpu_ids": [0], "processes": [{"pid": "9999", "name": "busy"}]},
+                {"ok": True, "gpu_ids": [0], "processes": [{"pid": "9999", "name": "busy"}]},
+                {"ok": True, "gpu_ids": [0], "processes": []},
+            ]
+            with patch("kaze_kit.lock._WAIT_IDLE_POLL_S", 0.01), patch(
+                "kaze_kit.lock.query_gpu_processes", side_effect=calls
+            ):
+                rc_idle = run_with_lease(p, [sys.executable, "-c", "print('ran')"], [0], wait_timeout=None, wait_idle=True)
+                self.assertEqual(rc_idle, 0)
+            with patch("kaze_kit.lock._WAIT_IDLE_POLL_S", 0.01), patch(
+                "kaze_kit.lock.query_gpu_processes",
+                return_value={"ok": True, "gpu_ids": [0], "processes": [{"pid": "9999", "name": "busy"}]},
+            ):
+                rc_busy = run_with_lease(p, [sys.executable, "-c", "print('ran')"], [0], wait_timeout=0.0, wait_idle=True)
+                self.assertEqual(rc_busy, EXIT_BUSY)
+
+            # 5) Two threads in the SAME process MUST NOT simultaneously enter acquire_lease
+            t1_entered = threading.Event()
+            t1_release = threading.Event()
+            t2_timed_out: list[bool] = []
+            active_count = 0
+            max_active = 0
+            cnt_lock = threading.Lock()
+
+            def _holder_thread() -> None:
+                nonlocal active_count, max_active
+                with acquire_lease(p, [0]):
+                    with cnt_lock:
+                        active_count += 1
+                        max_active = max(max_active, active_count)
+                    t1_entered.set()
+                    t1_release.wait(timeout=5.0)
+                    time.sleep(0.05)
+                    with cnt_lock:
+                        active_count -= 1
+
+            def _contender_thread() -> None:
+                nonlocal active_count, max_active
+                t1_entered.wait(timeout=5.0)
+                try:
+                    with acquire_lease(p, [0], wait_timeout=0.0):
+                        t2_timed_out.append(False)
+                except TimeoutError:
+                    t2_timed_out.append(True)
+                t1_release.set()
+                with acquire_lease(p, [0], wait_timeout=5.0):
+                    with cnt_lock:
+                        active_count += 1
+                        max_active = max(max_active, active_count)
+                    time.sleep(0.02)
+                    with cnt_lock:
+                        active_count -= 1
+
+            th1 = threading.Thread(target=_holder_thread)
+            th2 = threading.Thread(target=_contender_thread)
+            th1.start()
+            th2.start()
+            th1.join(timeout=10.0)
+            th2.join(timeout=10.0)
+            self.assertEqual(t2_timed_out, [True], "Second thread must fail with TimeoutError when wait_timeout=0.0")
+            self.assertEqual(max_active, 1, f"Two threads entered acquire_lease simultaneously (max_active={max_active})")
 
     def test_buddyinfo_2mib_parser(self) -> None:
         sample = "Node 0, zone Normal 10 5 2 0 0 0 0 0 0 4 2\n"
@@ -573,6 +793,35 @@ class TestFourModalRooflineAndCalibrate(unittest.TestCase):
         self.assertTrue(ov_rep["multi_engine_overlap_detected"])
         self.assertLessEqual(ov_rep["total_recoverable_e2e_pct"], 100.0)
 
+        # 6) Streaming VRAM op with flops > 0 and no gemm_sol_tflops MUST NOT emit false NEEDS_CALIBRATION,
+        #    while small_m_tc op without gemm_sol_tflops STILL emits NEEDS_CALIBRATION!
+        no_gemm_machine = {"gpu": {"vram_read_gbps": 1000.0, "vram_write_gbps": 1000.0}}
+        stream_flops_specs = [
+            {
+                "name": "rms_norm_elem",
+                "modality": "streaming",
+                "vram_read_bytes": 50e6,
+                "vram_write_bytes": 50e6,
+                "flops": 2e9,
+                "launch_overhead_ms": 0.0,
+            }
+        ]
+        stream_rep = analyze_roofline(no_gemm_machine, stream_flops_specs, {"rms_norm_elem": 0.105}, step_wall_ms=0.105)
+        self.assertEqual(stream_rep["uncalibrated_ops"], [])
+        self.assertEqual(stream_rep["ops"][0]["engine"], "gpu_vram")
+        self.assertAlmostEqual(stream_rep["ops"][0]["floor_ms"], 0.1, places=4)
+        self.assertEqual(stream_rep["ops"][0]["verdict"], "CLOSED")
+        self.assertNotEqual(stream_rep["stage_verdict"], "NEEDS_CALIBRATION")
+
+        tc_uncal = analyze_roofline(
+            no_gemm_machine,
+            [{"name": "proj_tc", "modality": "small_m_tc", "vram_read_bytes": 10e6, "flops": 50e9}],
+            {"proj_tc": 0.5},
+            step_wall_ms=0.5,
+        )
+        self.assertEqual(tc_uncal["uncalibrated_ops"], ["proj_tc"])
+        self.assertEqual(tc_uncal["stage_verdict"], "NEEDS_CALIBRATION")
+
     def test_calibrate_helpers_nccl_and_hw_profile_merge(self) -> None:
         for fname in ("bw_bench.cu", "gemm_bench.cu", "microarch_bench.cu"):
             self.assertTrue((MICROBENCH_DIR / fname).is_file())
@@ -602,7 +851,7 @@ class TestFourModalRooflineAndCalibrate(unittest.TestCase):
         )
         self.assertEqual([p["tflops"] for p in merged["bf16"]["gemm"]], [120.0, 180.0])
 
-    def test_uma_roofline_dtype_aliases_kernel_symbols_and_gb10_profile_regexes(self) -> None:
+    def test_uma_roofline_dtype_aliases_kernel_symbols_and_arm_profile_regexes(self) -> None:
         # 1) UMA `integrated: true` propagated from hw_profile.json + `uma_fold` vs `uma_joint`
         with tempfile.TemporaryDirectory() as td:
             hp = Path(td) / "hw_profile.json"
@@ -813,6 +1062,69 @@ class TestProfileAndTrace(unittest.TestCase):
             self.assertAlmostEqual(ns["gpu_union_active_ms"], 6.0)
             self.assertAlmostEqual(ns["sync_bubble_pct"], 40.0)
             self.assertTrue(ns["sync_bubble_alert"])
+
+    def test_profile_dedup_empty_sass_sqlite_nvtx_and_base_family(self) -> None:
+        # 1) EMPTY_SASS_INPUT emitted exactly once (never duplicated)
+        empty_sass = audit_ptxas_and_sass("Used 32 registers\n", "", forbidden_sass=[r"\bWGMMA\b"])
+        self.assertFalse(empty_sass["pass"])
+        empty_codes = [v["code"] for v in empty_sass["violations"] if v["code"] == "EMPTY_SASS_INPUT"]
+        self.assertEqual(len(empty_codes), 1, f"Expected exactly 1 EMPTY_SASS_INPUT, got {empty_sass['violations']}")
+
+        # 2) base_family=True allows FP32 SVE/AVX512 kernels to audit base vector width without demanding INT8/SVE2 narrowing
+        nm_ok = "0000000000001000 T kaze_edge_cpu_abi_version\n"
+        sve1_fp32 = "  0:\t65a10000\tfmla\tz0.s, p0/m, z1.s, z2.s\n"
+        self.assertFalse(audit_cpu_so_text(nm_ok, sve1_fp32, expected_isa="sve2", base_family=False)["pass"])
+        self.assertTrue(audit_cpu_so_text(nm_ok, sve1_fp32, expected_isa="sve2", base_family=True)["pass"])
+        avx512_fp32 = "  0:\t62f2\tvfmadd231ps\tzmm0, zmm1, zmm2\n"
+        self.assertFalse(audit_cpu_so_text(nm_ok, avx512_fp32, expected_isa="avx512_vnni", base_family=False)["pass"])
+        self.assertTrue(audit_cpu_so_text(nm_ok, avx512_fp32, expected_isa="avx512_vnni", base_family=True)["pass"])
+        self.assertFalse(audit_cpu_so_text(nm_ok, "  0:\t1e20\tfmul\ts0, s1, s2\n", expected_isa="sve2", base_family=True)["pass"])
+
+        # 3) SQLite fast-path when step_wall_ms == 0 AND NVTX_EVENTS range filtering (both inline text and StringIds textId)
+        with tempfile.TemporaryDirectory() as td:
+            db = Path(td) / "nvtx_step.sqlite"
+            con = sqlite3.connect(str(db))
+            con.execute("CREATE TABLE StringIds (id INTEGER, value TEXT)")
+            con.execute("INSERT INTO StringIds VALUES (1, 'k_warmup'), (2, 'k_decode'), (3, 'decode_id_range')")
+            con.execute("CREATE TABLE CUPTI_ACTIVITY_KIND_KERNEL (start INTEGER, end INTEGER, shortName INTEGER)")
+            con.execute("CREATE TABLE CUPTI_ACTIVITY_KIND_MEMCPY (start INTEGER, end INTEGER)")
+            con.execute("CREATE TABLE NVTX_EVENTS (start INTEGER, end INTEGER, text TEXT, textId INTEGER)")
+            # Warmup [0, 5ms] outside NVTX range; Decode [11ms, 15ms] + Memcpy [12ms, 14ms] inside NVTX range [10ms, 16ms]
+            con.execute("INSERT INTO CUPTI_ACTIVITY_KIND_KERNEL VALUES (0, 5000000, 1)")
+            con.execute("INSERT INTO CUPTI_ACTIVITY_KIND_KERNEL VALUES (11000000, 15000000, 2)")
+            con.execute("INSERT INTO CUPTI_ACTIVITY_KIND_MEMCPY VALUES (12000000, 14000000)")
+            con.execute("INSERT INTO NVTX_EVENTS VALUES (10000000, 16000000, 'decode_step', NULL)")
+            con.execute("INSERT INTO NVTX_EVENTS VALUES (10000000, 16000000, NULL, 3)")
+            con.commit()
+            con.close()
+
+            with patch("kaze_kit.profile.subprocess.run", side_effect=AssertionError("Must NOT invoke nsys stats on .sqlite")):
+                # step_wall_ms == 0 unfiltered fast-path
+                r_all = summarize_nsys_rep_file(db, step_wall_ms=0.0, steps=1)
+                self.assertTrue(r_all["exact_interval_union"])
+                self.assertAlmostEqual(r_all["gpu_union_active_ms"], 9.0)
+                self.assertEqual(r_all["sync_bubble_ms"], 0.0)
+                self.assertEqual(len(r_all["top_kernels"]), 2)
+
+                # Filtered by inline text NVTX range
+                r_nvtx = summarize_nsys_rep_file(db, step_wall_ms=0.0, steps=1, nvtx_range="decode_step")
+                self.assertEqual(r_nvtx["nvtx_range"], "decode_step")
+                self.assertAlmostEqual(r_nvtx["gpu_kernel_ms"], 4.0)
+                self.assertAlmostEqual(r_nvtx["memcpy_ms"], 2.0)
+                self.assertAlmostEqual(r_nvtx["gpu_union_active_ms"], 4.0)
+                self.assertEqual(r_nvtx["sync_bubble_ms"], 0.0)
+                self.assertEqual(r_nvtx["top_kernels"], [{"kernel": "k_decode", "per_step_ms": 4.0}])
+
+                # Filtered by StringIds textId NVTX range
+                r_nvtx_id = summarize_nsys_rep_file(db, step_wall_ms=5.0, steps=1, nvtx_range="decode_id_range")
+                self.assertAlmostEqual(r_nvtx_id["gpu_union_active_ms"], 4.0)
+                self.assertAlmostEqual(r_nvtx_id["sync_bubble_pct"], 20.0)
+                self.assertEqual(r_nvtx_id["top_kernels"], [{"kernel": "k_decode", "per_step_ms": 4.0}])
+
+                # Non-matching NVTX range returns 0 active ms cleanly without shelling out
+                r_miss = summarize_nsys_rep_file(db, step_wall_ms=0.0, steps=1, nvtx_range="no_such_range")
+                self.assertEqual(r_miss["gpu_union_active_ms"], 0.0)
+                self.assertEqual(r_miss["top_kernels"], [])
 
     def test_trace_cold_start_anthropic_codex_compaction_and_call_id(self) -> None:
         # 50-turn warm session (97% hit rate) with leading compaction stub + cold first usage must NOT false-alert
@@ -1049,6 +1361,109 @@ class TestCampaignRealLandingWalAndSecurity(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 submit_commit(repo, "lane-a", "HEAD", "closed lane")
             self.assertEqual(stop_campaign(repo, converged=True)["status"], "converged")
+
+    def test_wal_crash_recovery_full_state_bundle_events_and_history_idempotent(self) -> None:
+        from kaze_kit.campaign import read_jsonl
+
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td)
+            self._init_git_repo(repo)
+            init_campaign(repo, gpu="0", run_id="wal-run", weights=[str(repo / "model.toml")])
+            record_macro_audit(repo, "macro done")
+            l1 = prepare_lane(repo, "lane-w", engine="gpu", owned_files=["kernels/a.cu"])
+
+            # Create a real commit on main (simulating git merge --ff-only succeeded right before SIGKILL)
+            (repo / "kernels" / "a.cu").write_text("// wal landed\n", encoding="utf-8")
+            subprocess.run(["git", "add", "kernels/a.cu"], cwd=str(repo), check=True)
+            subprocess.run(["git", "commit", "-q", "-m", "perf: wal test"], cwd=str(repo), check=True)
+            new_sha = subprocess.run(["git", "rev-parse", "HEAD"], cwd=str(repo), capture_output=True, text=True, check=True).stdout.strip()
+
+            run_dir = repo / ".kaze" / "optimize" / "runs" / "wal-run"
+            bundles_dir = run_dir / "bundles"
+            cand_bundle = bundles_dir / f"cand_{new_sha[:12]}_4242"
+            cand_bundle.mkdir(parents=True, exist_ok=True)
+            (cand_bundle / "manifest.json").write_text('{"schema_version": 7}\n', encoding="utf-8")
+            (cand_bundle / ".complete").write_text("ok\n", encoding="utf-8")
+            orphan_bundle = bundles_dir / "cand_deadbeef0000_9999"
+            orphan_bundle.mkdir(parents=True, exist_ok=True)
+            (orphan_bundle / "manifest.json").write_text("{}\n", encoding="utf-8")
+
+            state_path = run_dir / "state.json"
+            st = json.loads(state_path.read_text(encoding="utf-8"))
+            sub_id = "sub-wal-1"
+            st["queue"].append({
+                "id": sub_id,
+                "lane": "lane-w",
+                "sha": new_sha,
+                "summary": "perf: wal test",
+                "allow_neutral_warm": True,
+                "status": "landing",
+                "landing_pid": 999999,
+            })
+            st["pending_land"] = {
+                "id": sub_id,
+                "lane": "lane-w",
+                "cand_sha": new_sha,
+                "new_sha": new_sha,
+                "summary": "perf: wal test",
+                "allow_neutral_warm": True,
+                "allow_test_edit": False,
+                "new_cum_factor": 1.042,
+                "serve_delta_val": 4.2,
+                "serve_delta_str": "+4.20%",
+                "guard_delta_str": "-0.15%",
+                "flags_str": "neutral-warm",
+                "cand_bundle": cand_bundle.name,
+                "duration_s": 12.5,
+            }
+            state_path.write_text(json.dumps(st), encoding="utf-8")
+
+            rec1 = campaign_status(repo, reconcile=True)
+            self.assertTrue(rec1["healed_pending_land"])
+            st1 = rec1["state"]
+            self.assertEqual(st1["main_sha"], new_sha)
+            self.assertEqual(st1["landed_count"], 1)
+            self.assertEqual(st1["consecutive_neutral_warm"], 1)
+            self.assertAlmostEqual(st1["cumulative_serve_factor"], 1.042, places=6)
+            self.assertIsNone(st1["pending_land"])
+            self.assertEqual(st1["lanes"]["lane-w"]["last_landed_sha"], new_sha)
+            # Promoted bundle preserved & orphan bundle cleaned up!
+            self.assertTrue((bundles_dir / new_sha[:12] / ".complete").is_file())
+            self.assertFalse(cand_bundle.exists())
+            self.assertFalse(orphan_bundle.exists())
+
+            events1 = [e for e in read_jsonl(run_dir / "events.jsonl") if e.get("event") == "land_pass" and e.get("id") == sub_id]
+            self.assertEqual(len(events1), 1)
+            self.assertAlmostEqual(events1[0]["delta_pct"], 4.2)
+            self.assertTrue(events1[0]["allow_neutral_warm"])
+
+            hist1 = (run_dir / "HISTORY.md").read_text(encoding="utf-8")
+            self.assertEqual(hist1.count(f"`{new_sha[:10]}`"), 1)
+            self.assertIn("+4.20%", hist1)
+            self.assertIn("-0.15%", hist1)
+            self.assertIn("`neutral-warm`", hist1)
+
+            # Re-running reconcile (even if pending_land were replayed after partial crash) must stay idempotent!
+            st_re = json.loads(state_path.read_text(encoding="utf-8"))
+            st_re["pending_land"] = {
+                "id": sub_id,
+                "lane": "lane-w",
+                "cand_sha": new_sha,
+                "new_sha": new_sha,
+                "summary": "perf: wal test",
+                "allow_neutral_warm": True,
+                "new_cum_factor": 1.042,
+                "serve_delta_val": 4.2,
+                "serve_delta_str": "+4.20%",
+                "guard_delta_str": "-0.15%",
+                "flags_str": "neutral-warm",
+            }
+            state_path.write_text(json.dumps(st_re), encoding="utf-8")
+            campaign_status(repo, reconcile=True)
+            events2 = [e for e in read_jsonl(run_dir / "events.jsonl") if e.get("event") == "land_pass" and e.get("id") == sub_id]
+            self.assertEqual(len(events2), 1)
+            hist2 = (run_dir / "HISTORY.md").read_text(encoding="utf-8")
+            self.assertEqual(hist2.count(f"`{new_sha[:10]}`"), 1)
 
     def test_explore_integrate_record_attempt_and_cli_gate_g1(self) -> None:
         with tempfile.TemporaryDirectory() as td:

@@ -410,10 +410,11 @@ class TestCrossRepoTriadIntegration(unittest.TestCase):
             hw_json = tmp / "hw_profile.json"
             hw_json.write_text(
                 json.dumps({
-                    "device": {"sm": "sm_89", "integrated": False, "l2_mib": 72.0},
-                    "bandwidth": {"vram_bw_by_rw_gbps": {"100R_0W": 920.0, "50R_50W": 840.0}, "l2_read_gbps": 4200.0},
+                    "device": {"sm_arch": "sm_89", "integrated": False, "l2_bytes": 72 * 1024 * 1024},
+                    "vram_bw_by_rw_gbps": {"1.000": 920.0, "0.500": 840.0},
+                    "working_set_sweep": [{"mib": 1, "read_warm_gbps": 4200.0}],
                     "microarch": {"graph_node_overhead_us": 2.4},
-                    "gemm_sol_tflops": {"bf16": {"1024": 280.0}},
+                    "gemm_sol_tflops": {"bf16": {"gemm": [{"m": 1024, "tflops": 280.0}]}},
                 }),
                 encoding="utf-8",
             )
@@ -426,10 +427,30 @@ class TestCrossRepoTriadIntegration(unittest.TestCase):
             )
             self.assertEqual(r.returncode, 0, r.stderr)
             ceilings = load_hardware_ceilings(machine_path=machine_toml, hw_profile_path=hw_json)
+            self.assertEqual(ceilings["gpu"]["sm"], "sm_89")
+            self.assertEqual(ceilings["gpu"]["l2_bytes"], 72 * 1024 * 1024)
+            self.assertEqual(ceilings["gpu"]["vram_bw_by_rw_gbps"], {"1.000": 920.0, "0.500": 840.0})
             specs = json.loads(op_specs_out.read_text(encoding="utf-8"))["ops"]
-            rep = analyze_roofline(ceilings, specs, {"example_gpu_scale": 0.01, "example_cpu_scale": 0.05})
+            specs.append({
+                "name": "tc_proj_bf16",
+                "modality": "small_m_tc",
+                "dtype": "bf16",
+                "gemm_m": 1024,
+                "flops": 280e9,
+                "launch_overhead_ms": 0.0,
+            })
+            rep = analyze_roofline(
+                ceilings,
+                specs,
+                {"example_gpu_scale": 0.01, "example_cpu_scale": 0.05, "tc_proj_bf16": 1.1},
+            )
             self.assertEqual(rep["missing_specs"], [])
-            self.assertEqual(len(rep["ops"]), 2)
+            self.assertEqual(rep["uncalibrated_ops"], [])
+            self.assertEqual(len(rep["ops"]), 3)
+            by_name = {o["name"]: o for o in rep["ops"]}
+            self.assertEqual(by_name["tc_proj_bf16"]["engine"], "gpu_compute")
+            self.assertAlmostEqual(by_name["tc_proj_bf16"]["floor_ms"], 1.0, places=3)
+            self.assertEqual(by_name["tc_proj_bf16"]["verdict"], "CLOSED")
 
         # Verify neutral guard ABBA and canonical invariants payloads pass validators.
         self.assertTrue(

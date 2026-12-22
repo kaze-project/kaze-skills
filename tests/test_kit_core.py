@@ -144,6 +144,13 @@ class TestAdaptersAndDoctor(unittest.TestCase):
             for tok in ("workload", "--manifest", "--trace", "--out", "--json"):
                 self.assertIn(tok, e_wl)
             self.assertIn("--check-abi", edge.cmd_verify(p / "m.json", p / "k"))
+            self.assertNotIn("--check-abi", edge.cmd_verify(p / "m.json", None))
+            with self.assertRaises(ValueError):
+                edge._weight_args([p / "w1", p / "w2", p / "w3"])
+            e_multi_gpu = edge.cmd_bench_compare(
+                p / "a.json", p / "b.json", p / "ka", p / "kb", p / "serve.toml", [p / "w1"], gpu="0,1"
+            )
+            self.assertEqual(e_multi_gpu[e_multi_gpu.index("--gpu") + 1], "0")
             e_rec = edge.cmd_test_logits_record(p / "m.json", p / "k", [p / "w1", p / "w2"], p / "anc")
             self.assertIn("--json", e_rec)
             self.assertIn("--draft-weights", e_rec)
@@ -171,8 +178,15 @@ class TestAdaptersAndDoctor(unittest.TestCase):
             (p / ".kaze" / "anchor").mkdir(parents=True)
             (p / ".kaze" / "hw_profile.json").write_text("{}", encoding="utf-8")
 
+            # Empty .kaze/anchor/ directory must NOT report anchor_exists=True
+            res_empty_anc = run_doctor(p, gpu="0", skip_gpu=True)
+            self.assertFalse(res_empty_anc["anchor_exists"])
+
+            (p / ".kaze" / "anchor" / "recording.json").write_text("{}", encoding="utf-8")
             res = run_doctor(p, gpu="0", skip_gpu=True)
             self.assertTrue(res["ok"])
+            self.assertTrue(res["anchor_exists"])
+            self.assertIn("host", res)
             self.assertTrue((p / ".kaze" / "locks" / "gpu0.lock").is_file())
             self.assertTrue(any("Zero-Vendor" in w for w in res["warnings"]))
 
@@ -260,6 +274,50 @@ class TestLockAndCrossProcessMutualExclusion(unittest.TestCase):
         res = parse_buddyinfo_2mib_mib(sample, page_size_bytes=4096)
         self.assertEqual(res["target_order"], 9)
         self.assertEqual(res["contiguous_2mib_mib"], 16)
+        self.assertEqual(res["per_node_2mib_mib"], {"0": 16})
+        # 64 KiB page kernel (e.g. aarch64): 64 KiB << 5 == 2 MiB
+        sample_64k = "Node 0, zone Normal 0 0 0 0 0 3 1\n"
+        res_64k = parse_buddyinfo_2mib_mib(sample_64k, page_size_bytes=65536)
+        self.assertEqual(res_64k["target_order"], 5)
+        self.assertEqual(res_64k["contiguous_2mib_mib"], 10)
+
+    def test_resolve_main_repo_multi_hop_shared_clone_and_uma_gpu_procs(self) -> None:
+        from kaze_kit.lock import query_gpu_processes, resolve_main_repo
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            main_r = root / "main"
+            main_r.mkdir()
+            subprocess.run(["git", "init", "-q"], cwd=str(main_r), check=True)
+            subprocess.run(["git", "config", "user.email", "t@kaze.local"], cwd=str(main_r), check=True)
+            subprocess.run(["git", "config", "user.name", "Kaze"], cwd=str(main_r), check=True)
+            (main_r / "a.txt").write_text("ok\n", encoding="utf-8")
+            (main_r / "sub").mkdir()
+            (main_r / "sub" / "b.txt").write_text("ok\n", encoding="utf-8")
+            subprocess.run(["git", "add", "."], cwd=str(main_r), check=True)
+            subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=str(main_r), check=True)
+
+            hop1 = root / "land_tmp"
+            hop2 = root / "build_tmp"
+            subprocess.run(["git", "clone", "-q", "--shared", str(main_r), str(hop1)], check=True)
+            subprocess.run(["git", "clone", "-q", "--shared", str(hop1), str(hop2)], check=True)
+            self.assertEqual(resolve_main_repo(hop1), main_r.resolve())
+            self.assertEqual(resolve_main_repo(hop2), main_r.resolve())
+            self.assertEqual(resolve_main_repo(hop2 / "sub"), main_r.resolve())
+
+        # UMA nvidia-smi returns `[Not Supported]` for used_memory while reporting valid PID & name!
+        fake_proc = subprocess.CompletedProcess(
+            args=["nvidia-smi"],
+            returncode=0,
+            stdout="GPU-1111, 4215, python3, [Not Supported]\n",
+            stderr="",
+        )
+        with patch("subprocess.run", return_value=fake_proc):
+            q = query_gpu_processes([0])
+            self.assertTrue(q["ok"])
+            self.assertEqual(len(q["processes"]), 1)
+            self.assertEqual(q["processes"][0]["pid"], "4215")
+            self.assertIsNone(q["processes"][0]["used_mib"])
 
 
 class TestGatesAntiGoodhartV1Contract(unittest.TestCase):
@@ -286,6 +344,17 @@ class TestGatesAntiGoodhartV1Contract(unittest.TestCase):
         ok, reason, _ = validate_bench_compare_anti_goodhart(guard_regress, is_guard=True)
         self.assertFalse(ok)
         self.assertIn("guard_regressed", reason)
+
+        # Neutral guard pass (~0% within noise) may have consistent_pairs=False and MUST pass!
+        guard_neutral = {
+            "delta_pct": -0.1,
+            "consistent_pairs": False,
+            "ref": {"effective_context": 32768, "effective_seqs": 4, "dropped": 0, "load_ms": 5000.0, "rss_mib": 8000.0},
+            "cand": {"effective_context": 32768, "effective_seqs": 4, "dropped": 0, "load_ms": 5050.0, "rss_mib": 8010.0},
+        }
+        g_ok, g_reason, _ = validate_bench_compare_anti_goodhart(guard_neutral, is_guard=True)
+        self.assertTrue(g_ok, g_reason)
+        self.assertEqual(g_reason, "guard_pass")
 
         serve_gain = {
             "delta_pct": 14.5,
@@ -465,14 +534,19 @@ class TestFourModalRooflineAndCalibrate(unittest.TestCase):
             self.assertEqual(c["pcie"]["h2d_overlap_gbps"], 18.0)
             self.assertEqual(c["nvme"]["seq_read_gbps"], 6.5)
 
-        # 2) Pure CPU op MUST NOT be misattributed to gpu_compute or GPU launch_ms
-        cpu_spec = [{"name": "example_cpu_scale", "modality": "streaming", "cpu_dram_bytes": 140e6, "flops": 2048}]
+        # 2) Pure CPU op MUST NOT be misattributed to gpu_compute or GPU launch_ms;
+        #    defaults to dram_gpu_local_gbps (90), using dram_all_numa_gbps (140) only for numa_tp.
+        cpu_spec = [{"name": "example_cpu_scale", "modality": "streaming", "cpu_dram_bytes": 90e6, "flops": 2048}]
         cpu_rep = analyze_roofline(c, cpu_spec, {"example_cpu_scale": 1.05}, step_wall_ms=1.05)
         op0 = cpu_rep["ops"][0]
         self.assertEqual(op0["engine"], "cpu_dram")
-        # Solo CPU op uses solo dram_gbps (140), NOT overlap (72) -> floor ~ 1.0ms
         self.assertAlmostEqual(op0["floor_ms"], 1.0, places=3)
         self.assertEqual(op0["verdict"], "CLOSED")
+
+        cpu_tp_spec = [{"name": "tp_cpu", "modality": "streaming", "cpu_dram_bytes": 140e6, "numa": "numa_tp"}]
+        cpu_tp_rep = analyze_roofline(c, cpu_tp_spec, {"tp_cpu": 1.05}, step_wall_ms=1.05)
+        self.assertAlmostEqual(cpu_tp_rep["ops"][0]["floor_ms"], 1.0, places=3)
+        self.assertEqual(cpu_tp_rep["ops"][0]["verdict"], "CLOSED")
 
         # 3) Fast sub-ms 25%-SOL decode (10 ops * 0.06ms, floor 0.015ms, gap 0.045ms < 0.05ms) MUST NOT false-converge
         fast_machine = {"gpu": {"vram_read_gbps": 1000.0, "vram_write_gbps": 1000.0, "sm_count": 64}}
@@ -527,6 +601,108 @@ class TestFourModalRooflineAndCalibrate(unittest.TestCase):
             {"bf16": {"gemm": [{"m": 64, "tflops": 200.0, "l2_flush": "warm"}, {"m": 128, "tflops": 180.0, "l2_flush": "cold"}]}},
         )
         self.assertEqual([p["tflops"] for p in merged["bf16"]["gemm"]], [120.0, 180.0])
+
+    def test_uma_roofline_dtype_aliases_kernel_symbols_and_gb10_profile_regexes(self) -> None:
+        # 1) UMA `integrated: true` propagated from hw_profile.json + `uma_fold` vs `uma_joint`
+        with tempfile.TemporaryDirectory() as td:
+            hp = Path(td) / "hw_profile.json"
+            hp.write_text(
+                json.dumps(
+                    {
+                        "device": {"integrated": True, "sm_arch": "sm_121", "sm_count": 48},
+                        "vram_bw_by_rw_gbps": {"1.000": 240.0, "0.000": 200.0},
+                        "microarch": {"graph_node_overhead_us": 2.0, "launch_overhead_us": 6.0},
+                        "gemm_sol_tflops": {
+                            "fp8": {"gemm": [{"m": 64, "tflops": 180.0}]},
+                            "nvfp4": {"gemm": [{"m": 64, "tflops": 360.0}]},
+                            "fp16": {"gemm": [{"m": 64, "tflops": 90.0}]},
+                            "int8": {"gemm": [{"m": 64, "tflops": 180.0}]},
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            uma_ceil = load_hardware_ceilings(hw_profile_path=hp)
+        self.assertTrue(uma_ceil["gpu"]["integrated"])
+
+        # With `uma_fold: true`, pcie_bytes is skipped; GPU+CPU contention uses `uma_joint`
+        uma_specs = [
+            {
+                "name": "folded_moe",
+                "modality": "streaming",
+                "uma_fold": True,
+                "vram_read_bytes": 120e6,
+                "pcie_bytes": 120e6,
+                "cpu_dram_bytes": 120e6,
+                "launch_overhead_ms": 0.0,
+                "kernel_symbols": ["k_moe_a", "k_moe_b"],
+            },
+            {
+                "name": "fp4_proj",
+                "modality": "small_m_tc",
+                "dtype": "fp4e2m1",
+                "gemm_m": 64,
+                "flops": 360e9,
+                "launch_overhead_ms": 0.0,
+            },
+            {
+                "name": "nvme_spill",
+                "modality": "streaming",
+                "engine": "nvme",
+                "nvme_write_bytes": 4.0e6,
+            },
+        ]
+        uma_ceil["nvme"] = {"seq_read_gbps": 6.0, "seq_write_gbps": 4.0}
+        # Pipe raw NSYS kernel symbols (`k_moe_a` + `k_moe_b` aggregate into `folded_moe`) and pass exact `gpu_union_active_ms`
+        rep = analyze_roofline(
+            uma_ceil,
+            uma_specs,
+            {"k_moe_a": 0.8, "k_moe_b": 0.8, "fp4_proj": 1.05, "nvme_spill": 1.05},
+            step_wall_ms=3.8,
+            gpu_union_active_ms=3.7,
+        )
+        self.assertTrue(rep["integrated_uma"])
+        self.assertEqual(rep["missing_specs"], [])
+        self.assertEqual(rep["uncalibrated_ops"], [])
+        self.assertAlmostEqual(rep["sync_bubble_ms"], 0.1, places=3)
+        by_name = {o["name"]: o for o in rep["ops"]}
+        # folded_moe: 120MB GPU + 120MB CPU on 240 GB/s unified bus => 1.0ms uma_joint floor (pcie_bytes ignored!)
+        self.assertEqual(by_name["folded_moe"]["engine"], "uma_joint")
+        self.assertEqual(by_name["folded_moe"]["modality"], "uma_joint")
+        self.assertAlmostEqual(by_name["folded_moe"]["floor_ms"], 1.0, places=3)
+        self.assertAlmostEqual(by_name["folded_moe"]["actual_ms"], 1.6, places=3)
+        # fp4e2m1 alias resolved to nvfp4 360 TFLOPS -> 1.0ms floor -> CLOSED
+        self.assertEqual(by_name["fp4_proj"]["engine"], "gpu_compute")
+        self.assertAlmostEqual(by_name["fp4_proj"]["floor_ms"], 1.0, places=3)
+        self.assertEqual(by_name["fp4_proj"]["verdict"], "CLOSED")
+        # nvme_write_bytes 4 MB @ 4 GB/s -> 1.0ms floor
+        self.assertEqual(by_name["nvme_spill"]["engine"], "nvme")
+        self.assertAlmostEqual(by_name["nvme_spill"]["floor_ms"], 1.0, places=3)
+
+        # 2) SIMD regex hardening (`avx2` suffixed mnemonics, `neon` rejects scalar fmul/fadd, `dotprod`, `sve2`)
+        nm_ok = "0000000000001000 T kaze_edge_cpu_abi_version\n"
+        self.assertTrue(audit_cpu_so_text(nm_ok, " 0:\tc4\tvfmadd231ps %ymm0,%ymm1,%ymm2\n", expected_isa="avx2")["pass"])
+        self.assertFalse(audit_cpu_so_text(nm_ok, " 0:\t1e20\tfmul s0, s1, s2\n 4:\t1e21\tfadd s0, s0, s3\n", expected_isa="neon")["pass"])
+        self.assertTrue(audit_cpu_so_text(nm_ok, " 0:\t4e20\tadd v0.16b, v1.16b, v2.16b\n", expected_isa="neon")["pass"])
+        self.assertTrue(audit_cpu_so_text(nm_ok, " 0:\t4e80\tsdot v0.4s, v1.16b, v2.16b\n", expected_isa="dotprod")["pass"])
+        self.assertTrue(audit_cpu_so_text(nm_ok, " 0:\t6e40\tbfmmla v0.4s, v1.8h, v2.8h\n", expected_isa="sve2")["pass"])
+
+        # 3) NCU UMA memory throughput fallback (`gpu__compute_memory_throughput`)
+        diff = compare_ncu_reports(
+            {"kernels": [{"kernel": "k1", "metrics": {"gpu__time_duration.sum": 100.0}}]},
+            {
+                "kernels": [
+                    {
+                        "kernel": "k1",
+                        "metrics": {
+                            "gpu__time_duration.sum": 80.0,
+                            "gpu__compute_memory_throughput.avg.pct_of_peak_sustained_elapsed": 88.5,
+                        },
+                    }
+                ]
+            },
+        )
+        self.assertEqual(diff["comparisons"][0]["dram_sol_pct"], 88.5)
 
 
 class TestProfileAndTrace(unittest.TestCase):

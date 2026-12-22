@@ -33,6 +33,7 @@ FORBIDDEN_PATTERNS = [
     re.compile(r"\bncu-report-skill\b"),
     re.compile(r"\bkaze-site\b"),
     re.compile(r"\bkernelwiki\b|\bKAZE_KERNEL_KB\b", re.IGNORECASE),
+    re.compile(r"\bkern[-_](?:edge|core)\b", re.IGNORECASE),
 ]
 
 SKILL_LINE_BUDGETS = {
@@ -286,9 +287,10 @@ class TestSkillsHygieneAndIronLaw(unittest.TestCase):
     def test_cross_template_parity_when_siblings_present(self) -> None:
         core_tpl = REPO_ROOT.parent / "kaze-core-template"
         edge_tpl = REPO_ROOT.parent / "kaze-edge-template"
-        if not (core_tpl.is_dir() and edge_tpl.is_dir()):
-            self.skipTest("Sibling templates not checked out alongside kaze-skills")
-        for tpl in (core_tpl, edge_tpl):
+        present = [tpl for tpl in (core_tpl, edge_tpl) if tpl.is_dir()]
+        if not present:
+            self.skipTest("No sibling templates checked out alongside kaze-skills")
+        for tpl in present:
             for bad in ("prebuilt", "third_party", "upstreams.json"):
                 self.assertFalse((tpl / bad).exists(), f"Zero-Vendor violation in {tpl.name}: {bad}")
             self.assertTrue((tpl / "kernels.lock.json").is_file())
@@ -296,21 +298,18 @@ class TestSkillsHygieneAndIronLaw(unittest.TestCase):
             self.assertEqual((tpl / "CLAUDE.md").read_text(encoding="utf-8").strip(), "@AGENTS.md")
             pyproj = (tpl / "pyproject.toml").read_text(encoding="utf-8")
             self.assertIn("package = false", pyproj, f"{tpl.name}/pyproject.toml must disable uv package install")
+            eval_text = (tpl / "tests" / "e2e" / "run_eval.py").read_text(encoding="utf-8")
+            self.assertIn("--score-only", eval_text)
+            self.assertIn("--num-fewshot", eval_text)
             for f in tpl.rglob("*"):
-                if not f.is_file() or f.suffix not in (".py", ".md", ".toml", ".c", ".cu", ".yml"):
+                if not f.is_file() or f.suffix not in (".py", ".md", ".toml", ".c", ".cu", ".h", ".sh", ".json", ".yml"):
                     continue
-                if ".kaze" in f.parts or "__pycache__" in f.parts:
+                if ".kaze" in f.parts or "__pycache__" in f.parts or ".git" in f.parts or "artifacts" in f.parts or "build" in f.parts:
                     continue
                 text = f.read_text(encoding="utf-8", errors="replace")
                 for pat in FORBIDDEN_PATTERNS:
                     m = pat.search(text)
                     self.assertIsNone(m, f"Iron Law violation `{pat.pattern}` in {tpl.name}/{f.relative_to(tpl)}: {m}")
-        core_eval = (core_tpl / "tests" / "e2e" / "run_eval.py").read_text(encoding="utf-8")
-        edge_eval = (edge_tpl / "tests" / "e2e" / "run_eval.py").read_text(encoding="utf-8")
-        self.assertIn("--score-only", core_eval)
-        self.assertIn("--score-only", edge_eval)
-        self.assertIn("--num-fewshot", core_eval)
-        self.assertIn("--num-fewshot", edge_eval)
 
 
 if __name__ == "__main__":

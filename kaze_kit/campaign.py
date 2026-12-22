@@ -44,6 +44,7 @@ from .lock import (
     parse_gpu_ids,
     resolve_main_repo,
     strip_lease_env,
+    visible_gpu_selectors,
 )
 from .profile import SIMD_BASE_FAMILY, audit_cpu_so_file, audit_ptxas_and_sass
 
@@ -270,10 +271,10 @@ def _verify_anchor_integrity(anchor_dir: Path, expected: dict[str, str]) -> None
         raise RuntimeError("anchor_tampered: `.kaze/anchor/` checksums diverged from campaign baseline")
 
 
-def _detect_host_gpu_arch() -> str | None:
+def _detect_host_gpu_arch(gpu_id: int = 0) -> str | None:
     try:
         proc = subprocess.run(
-            ["nvidia-smi", "--query-gpu=compute_cap", "--format=csv,noheader"],
+            ["nvidia-smi", "-i", visible_gpu_selectors([gpu_id])[0], "--query-gpu=compute_cap", "--format=csv,noheader"],
             capture_output=True,
             text=True,
             encoding="utf-8",
@@ -293,7 +294,9 @@ def _detect_host_gpu_arch() -> str | None:
     return None
 
 
-def _resolve_target_key(repo: Path, runtime: str, model_meta: dict[str, Any]) -> str:
+def _resolve_target_key(
+    repo: Path, runtime: str, model_meta: dict[str, Any], gpu_ids: list[int] | None = None,
+) -> str:
     targets = model_meta.get("targets", {})
     if runtime == "kaze-edge":
         from .doctor import _probe_cpu_isa
@@ -303,14 +306,29 @@ def _resolve_target_key(repo: Path, runtime: str, model_meta: dict[str, Any]) ->
         machine = resolve_main_repo(repo) / KAZE_DIR / MACHINE_FILE
         if machine.is_file():
             m = tomllib.loads(machine.read_text(encoding="utf-8"))
-            g = str(m.get("gpu", {}).get("sm") or "").strip() or g
+            primary = m.get("gpu", {})
+            if gpu_ids:
+                inventory = {primary.get("index", 0): primary}
+                inventory.update({item["index"]: item for item in m.get("gpus", [])})
+                for ordinal in gpu_ids:
+                    if not inventory.get(ordinal, {}).get("sm"):
+                        raise ValueError(f"machine.toml lacks a calibrated SM for GPU {ordinal}")
+                primary = inventory[gpu_ids[0]]
+            g = str(primary.get("sm") or "").strip() or g
             c = str(m.get("host", {}).get("isa") or "").strip() or c
+        elif gpu_ids and len(gpu_ids) > 1:
+            raise ValueError("A multi-GPU edge campaign requires an ordered machine.toml inventory")
         if not g:
-            g = _detect_host_gpu_arch() or "sm_89"
+            g = _detect_host_gpu_arch((gpu_ids or [0])[0])
+        if not g:
+            raise ValueError("No GPU architecture found. Calibrate the hardware or set targets.default_gpu_arch")
         if not c:
             c = _probe_cpu_isa()[0] or "scalar"
         return f"{g}-{c}"
-    return str(targets.get("default_arch") or "sm_120a").strip()
+    arch = str(targets.get("default_arch") or "").strip() or _detect_host_gpu_arch((gpu_ids or [0])[0])
+    if not arch:
+        raise ValueError("No GPU architecture found. Set targets.default_arch in model.toml")
+    return arch
 
 
 def _normalize_repo_rel_path(raw: str) -> str | None:
@@ -434,7 +452,7 @@ def init_campaign(
         raise RuntimeError("Detached HEAD is not supported for `campaign init`; checkout a branch first.")
 
     eff_profile = profile or ("default" if det.runtime == "kaze-edge" else "serve")
-    target_key = _resolve_target_key(repo, det.runtime, det.model_meta)
+    target_key = _resolve_target_key(repo, det.runtime, det.model_meta, gpu_ids)
     rid = run_id or dt.datetime.now(dt.timezone.utc).strftime("opt-%Y%m%d-%H%M%S")
     run_dir = _opt_root(repo) / "runs" / rid
     for sub in ("bundles", "lanes", "wip", "logs"):
@@ -451,7 +469,7 @@ def init_campaign(
         "profile": eff_profile,
         "gpu_ids": gpu_ids,
         "budget_hours": hours,
-        "weights": weights or [],
+        "weights": [str((repo / Path(w).expanduser()).resolve()) for w in weights or []],
         "serve_workload": serve_workload,
         "guard_workload": guard_workload,
         "anchor_dir": str(anchor_dir),
@@ -591,7 +609,7 @@ def prepare_lane(
             for v in active_lanes.values():
                 if v.get("engine") == "gpu" and v.get("gpu") in usage:
                     usage[v["gpu"]] += 1
-            bound_gpu = min(gpu_ids, key=lambda g: (usage[g], g))
+            bound_gpu = min(gpu_ids, key=usage.__getitem__)
 
         lane_dir = run_dir / "lanes" / lane
         lane_repo = lane_dir / "repo"
@@ -893,9 +911,12 @@ def _build_and_gen_bundle(
 
     build_cmd = [py, "scripts/build.py"]
     gen_cmd = [py, "scripts/gen.py", "--profile", profile]
-    if runtime == "kaze-edge" and machine.is_file():
-        build_cmd += ["--machine", str(machine)]
-        gen_cmd += ["--machine", str(machine)]
+    if runtime == "kaze-edge":
+        device_args = ["--gpu", format_gpu_spec(config["gpu_ids"])]
+        if machine.is_file():
+            device_args += ["--machine", str(machine)]
+        build_cmd += device_args
+        gen_cmd += device_args
 
     # 1. Run `build.py` FIRST and statically audit compiled `.cubin`/`.ptxas.log`/`.sass` & `.so`
     #    BEFORE invoking `gen.py` (which imports candidate-owned `scripts/gen/ops_*.py`).
@@ -917,22 +938,25 @@ def _build_and_gen_bundle(
 
     if run_static_audit:
         ptxas_dir = work_repo / "build" / target_key
-        forbid_pats: list[str] = []
         kt_cfg: dict[str, Any] = {}
         # Read candidate `kernels.toml` (already verified against Trusted-Main integrity rules)
         # so newly added CPU kernels' audit declarations are also enforced.
         kt_path = work_repo / "kernels.toml" if (work_repo / "kernels.toml").is_file() else (main_repo / "kernels.toml")
         if kt_path.is_file():
             kt_cfg = tomllib.loads(kt_path.read_text(encoding="utf-8"))
-            fs_map = kt_cfg.get("cuda_flags", {}).get("forbidden_sass", {})
-            g_arch = target_key.split("-", 1)[0]
+        fs_map = kt_cfg.get("cuda_flags", {}).get("forbidden_sass", {})
+        cubins = sorted(src_kernels.rglob("*.cubin")) if src_kernels.is_dir() else []
+        logs = sorted(ptxas_dir.rglob("*.ptxas.log")) if ptxas_dir.is_dir() else []
+        for cubin in cubins:
+            log = ptxas_dir / cubin.relative_to(src_kernels).with_suffix(".ptxas.log")
+            if not log.is_file() and (runtime == "kaze-edge" or ptxas_dir.is_dir()):
+                raise RuntimeError(f"static_audit_failed:missing_ptxas_logs_for_cubins:{cubin.name}")
+        for log_p in logs:
+            g_arch = target_key.split("-", 1)[0] if log_p.parent == ptxas_dir else log_p.parent.name
             forbid_pats = list(fs_map.get(g_arch) or fs_map.get(g_arch.rstrip("af")) or [])
-        cubin_files = sorted(src_kernels.glob("*.cubin")) if src_kernels.is_dir() else []
-        ptxas_logs = sorted(ptxas_dir.glob("*.ptxas.log")) if ptxas_dir.is_dir() else []
-        if cubin_files and not ptxas_logs and ptxas_dir.is_dir():
-            raise RuntimeError("static_audit_failed:missing_ptxas_logs_for_cubins")
-        for log_p in ptxas_logs:
             sass_p = log_p.with_name(log_p.name.removesuffix(".ptxas.log") + ".sass")
+            if forbid_pats and not sass_p.is_file():
+                raise RuntimeError(f"static_audit_failed:missing_sass:{log_p.relative_to(ptxas_dir)}")
             sass_txt = sass_p.read_text(encoding="utf-8", errors="replace") if sass_p.is_file() else ""
             audit = audit_ptxas_and_sass(
                 ptxas_log=log_p.read_text(encoding="utf-8", errors="replace"),
@@ -1333,7 +1357,7 @@ def _land_next_sync(
             _git(build_tmp, "checkout", "-q", new_sha)
 
             det_now = detect_runtime(repo, runtime_override=config["runtime"])
-            config["target_key"] = _resolve_target_key(repo, config["runtime"], det_now.model_meta)
+            config["target_key"] = _resolve_target_key(repo, config["runtime"], det_now.model_meta, config["gpu_ids"])
             ref_bundle = run_dir / "bundles" / main_sha[:12]
             ref_manifest, ref_kernels = _build_clean_ref_bundle(repo, run_dir, main_sha, config, ref_bundle)
 
@@ -1342,7 +1366,7 @@ def _land_next_sync(
                 build_tmp, repo, config, cand_bundle_tmp, run_static_audit=True
             )
             adapter = get_adapter(build_tmp, runtime_override=config["runtime"])
-            weights = [Path(w) for w in config.get("weights", [])]
+            weights = [(repo / Path(w).expanduser()).resolve() for w in config.get("weights", [])]
             gpu_spec = format_gpu_spec(config.get("gpu_ids", [0]))
             anchor_dir = Path(config["anchor_dir"])
             _verify_anchor_integrity(anchor_dir, config.get("anchor_hashes", {}))
@@ -1358,6 +1382,7 @@ def _land_next_sync(
                 check_script=trusted_check,
                 profile=config.get("profile"),
                 require_check_script=True,
+                gpu=gpu_spec,
             )
             if not g0.passed:
                 raise RuntimeError(f"G0:{g0.reason}")

@@ -28,6 +28,7 @@ from kaze_kit.calibrate import (  # noqa: E402
     parse_nccl_stdout,
 )
 from kaze_kit.campaign import (  # noqa: E402
+    _build_and_gen_bundle,
     _check_kernels_toml_integrity,
     campaign_status,
     init_campaign,
@@ -750,6 +751,21 @@ class TestGatesAntiGoodhartV1Contract(_OfflineDeviceCase):
             })
             self.assertFalse(ok_bad, f"Must reject invariant status={bad_status}")
 
+    def test_campaign_chooses_first_selected_gpu_from_inventory(self) -> None:
+        from kaze_kit.campaign import _resolve_target_key
+
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td)
+            (repo / ".kaze").mkdir()
+            (repo / ".kaze" / "machine.toml").write_text(
+                '[gpu]\nindex=0\nsm="primary"\n[[gpus]]\nindex=1\nsm="secondary"\n[host]\nisa="host"\n',
+                encoding="utf-8",
+            )
+            self.assertEqual(_resolve_target_key(repo, "kaze-edge", {}, [1,0]), "secondary-host")
+            self.assertEqual(_resolve_target_key(repo, "kaze-edge", {}, [0,1]), "primary-host")
+            with self.assertRaises(ValueError):
+                _resolve_target_key(repo, "kaze-edge", {}, [1,2])
+
     def test_g0_g1_g2_g4_and_record_anchor(self) -> None:
         calls: list[str] = []
 
@@ -1377,6 +1393,22 @@ class TestCampaignRealLandingWalAndSecurity(_OfflineDeviceCase):
         (root / ".kaze" / "anchor").mkdir(parents=True, exist_ok=True)
         (root / ".kaze" / "anchor" / "ref.bin").write_bytes(b"golden-anchor")
 
+    def test_edge_build_and_generation_share_device_selection_without_calibration(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td)
+            self._init_git_repo(repo)
+            for script in ("build", "gen"):
+                path = repo / "scripts" / f"{script}.py"
+                path.write_text(
+                    "import sys\n"
+                    "assert sys.argv[sys.argv.index('--gpu') + 1] == '1'\n"
+                    "assert '--machine' not in sys.argv\n" + path.read_text()
+                )
+            config = {"runtime": "kaze-edge", "target_key": "fixture", "profile": "serve", "gpu_ids": [1]}
+            manifest, kernels = _build_and_gen_bundle(repo, repo, config, repo / "bundle")
+            self.assertTrue(manifest.is_file())
+            self.assertTrue((kernels / "k.cubin").is_file())
+
     def test_concurrency_dry_run_readonly_real_land_tamper_wal_and_resume(self) -> None:
         self.assertEqual(recommended_max_gpu_lanes(1, macro_phase=True), 1)
         self.assertEqual(recommended_max_gpu_lanes(4, macro_phase=True), 1)  # Macro always 1
@@ -1524,9 +1556,14 @@ class TestCampaignRealLandingWalAndSecurity(_OfflineDeviceCase):
         with tempfile.TemporaryDirectory() as td:
             repo = Path(td)
             self._init_git_repo(repo)
-            init_campaign(repo, gpu="0", run_id="wal-run", weights=[str(repo / "model.toml")])
+            init_campaign(repo, gpu="1,0", run_id="wal-run", weights=["model.toml", "../draft"])
+            config_file = repo / ".kaze" / "optimize" / "runs" / "wal-run" / "config.json"
+            config = json.loads(config_file.read_text())
+            self.assertEqual(config["gpu_ids"], [1, 0])
+            self.assertEqual(config["weights"], [str(repo / "model.toml"), str(repo.parent / "draft")])
             record_macro_audit(repo, "macro done")
             l1 = prepare_lane(repo, "lane-w", engine="gpu", owned_files=["kernels/a.cu"])
+            self.assertEqual(l1["gpu"], 1)
 
             # Create a real commit on main (simulating git merge --ff-only succeeded right before SIGKILL)
             (repo / "kernels" / "a.cu").write_text("// wal landed\n", encoding="utf-8")
@@ -1776,7 +1813,8 @@ class TestCampaignRealLandingWalAndSecurity(_OfflineDeviceCase):
                 _validate_staged_diff(repo, repo, owned_files=["kernels.toml"], phase="macro_lhf", allow_test_edit=False)
 
             # Empty `default_gpu_arch`/`default_cpu_isa` in `model.toml` must NOT produce `"-"`
-            tk = _resolve_target_key(repo, "kaze-edge", {"targets": {"default_gpu_arch": "", "default_cpu_isa": ""}})
+            with patch("kaze_kit.campaign._detect_host_gpu_arch", return_value="sm_fixture"):
+                tk = _resolve_target_key(repo, "kaze-edge", {"targets": {"default_gpu_arch": "", "default_cpu_isa": ""}})
             self.assertNotEqual(tk, "-")
             g_part, c_part = tk.split("-", 1)
             self.assertTrue(g_part.startswith("sm_"))

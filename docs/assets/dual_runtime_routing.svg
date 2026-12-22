@@ -1,0 +1,112 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 340" width="1200" height="340" role="img" aria-label="Dual-Runtime Routing: kaze-core vs kaze-edge">
+  <defs>
+    <marker id="arrDark" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 0 1.2 L 9.5 5 L 0 8.8 z" fill="#334155"/>
+    </marker>
+    <marker id="arrBlue" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 0 1.2 L 9.5 5 L 0 8.8 z" fill="#1D4ED8"/>
+    </marker>
+    <marker id="arrSage" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 0 1.2 L 9.5 5 L 0 8.8 z" fill="#047857"/>
+    </marker>
+    <style>
+      .title { font-family: Inter, 'Helvetica Neue', Arial, sans-serif; font-size: 17px; font-weight: 700; fill: #0F172A; letter-spacing: -0.2px; }
+      .sub { font-family: Inter, 'Helvetica Neue', Arial, sans-serif; font-size: 11.2px; font-weight: 400; fill: #475569; }
+      .sub-light { font-family: Inter, 'Helvetica Neue', Arial, sans-serif; font-size: 10.6px; font-weight: 400; fill: #CBD5E1; }
+      .sub-plum { font-family: Inter, 'Helvetica Neue', Arial, sans-serif; font-size: 11.2px; font-weight: 400; fill: #5B21B6; }
+      .card-h { font-family: Inter, 'Helvetica Neue', Arial, sans-serif; font-size: 13.5px; font-weight: 700; }
+      .card-b { font-family: Inter, 'Helvetica Neue', Arial, sans-serif; font-size: 11.2px; font-weight: 400; fill: #334155; }
+      .mono { font-family: 'JetBrains Mono', Consolas, ui-monospace, monospace; font-size: 10.6px; font-weight: 600; }
+      .pill { font-family: Inter, 'Helvetica Neue', Arial, sans-serif; font-size: 9.6px; font-weight: 700; letter-spacing: 0.25px; }
+      .edge-lbl { font-family: 'JetBrains Mono', Consolas, ui-monospace, monospace; font-size: 10.2px; font-weight: 600; }
+    </style>
+  </defs>
+
+  <!-- Canvas -->
+  <rect x="0" y="0" width="1200" height="340" fill="#FFFFFF"/>
+  <rect x="1" y="1" width="1198" height="338" rx="8" fill="#FFFFFF" stroke="#E2E8F0" stroke-width="1"/>
+
+  <!-- Header -->
+  <text x="28" y="34" class="title">Dual-Runtime Routing (kaze-core vs. kaze-edge)</text>
+  <text x="1172" y="34" text-anchor="end" class="sub">Single skill suite &amp; 6-Verb JSON Agent Control Plane dispatched automatically via kaze-kit detect</text>
+  <line x1="28" y1="46" x2="1172" y2="46" stroke="#E2E8F0" stroke-width="1"/>
+
+  <!-- Card 1: model.toml -->
+  <rect x="28" y="136" width="190" height="92" rx="8" fill="#F8FAFC" stroke="#64748B" stroke-width="1.4"/>
+  <rect x="42" y="148" width="90" height="20" rx="4" fill="#E2E8F0"/>
+  <text x="87" y="162" text-anchor="middle" class="mono" fill="#0F172A">model.toml</text>
+  <text x="42" y="189" class="card-b">Declares target runtime:</text>
+  <text x="42" y="208" class="mono" fill="#334155">kaze-core | kaze-edge</text>
+
+  <!-- Arrow 1 -> 2 -->
+  <line x1="218" y1="182" x2="256" y2="182" stroke="#334155" stroke-width="1.8" marker-end="url(#arrDark)"/>
+
+  <!-- Card 2: kaze-kit detect -->
+  <rect x="260" y="142" width="150" height="80" rx="8" fill="#0F172A" stroke="#0F172A" stroke-width="1.4"/>
+  <text x="335" y="174" text-anchor="middle" class="mono" fill="#F8FAFC">kaze-kit detect</text>
+  <text x="335" y="196" text-anchor="middle" class="pill" fill="#94A3B8">RUNTIME ROUTER</text>
+  <text x="335" y="211" text-anchor="middle" class="sub-light">loads schema refs</text>
+
+  <!-- Branch Arrows from detect to Adapters -->
+  <!-- Top branch (kaze-core) -->
+  <path d="M 410 168 L 438 168 L 438 118 L 570 118" fill="none" stroke="#1D4ED8" stroke-width="1.8" marker-end="url(#arrBlue)"/>
+  <rect x="448" y="96" width="114" height="20" rx="4" fill="#EFF6FF" stroke="#BFDBFE" stroke-width="1"/>
+  <text x="505" y="110" text-anchor="middle" class="edge-lbl" fill="#1E40AF">schema v7</text>
+
+  <!-- Bottom branch (kaze-edge) -->
+  <path d="M 410 196 L 438 196 L 438 248 L 570 248" fill="none" stroke="#047857" stroke-width="1.8" marker-end="url(#arrSage)"/>
+  <rect x="448" y="226" width="114" height="20" rx="4" fill="#ECFDF5" stroke="#A7F3D0" stroke-width="1"/>
+  <text x="505" y="240" text-anchor="middle" class="edge-lbl" fill="#065F46">schema edge-1</text>
+
+  <!-- Card 3A: KazeCoreAdapter -->
+  <rect x="574" y="68" width="302" height="104" rx="8" fill="#EFF6FF" stroke="#1D4ED8" stroke-width="1.5"/>
+  <text x="592" y="92" class="card-h" fill="#1E3A8A">KazeCoreAdapter</text>
+  <rect x="780" y="77" width="82" height="20" rx="4" fill="#DBEAFE"/>
+  <text x="821" y="91" text-anchor="middle" class="pill" fill="#1E40AF">kaze-core</text>
+  <text x="592" y="116" class="card-b">CUDA .cubin · extern:cublaslt / nccl</text>
+  <text x="592" y="136" class="card-b">Single-graph Call.lane / Call.after</text>
+  <text x="592" y="156" class="mono" fill="#1E40AF">Invariants: I1–I4 · Datacenter / Multi-GPU</text>
+
+  <!-- Card 3B: KazeEdgeAdapter -->
+  <rect x="574" y="196" width="302" height="104" rx="8" fill="#ECFDF5" stroke="#047857" stroke-width="1.5"/>
+  <text x="592" y="220" class="card-h" fill="#065F46">KazeEdgeAdapter</text>
+  <rect x="780" y="205" width="82" height="20" rx="4" fill="#D1FAE5"/>
+  <text x="821" y="219" text-anchor="middle" class="pill" fill="#065F46">kaze-edge</text>
+  <text x="592" y="244" class="card-b">CUDA .cubin + CPU cpu_cabi .so (112B)</text>
+  <text x="592" y="264" class="card-b">5-Tier VRAM / VMM / DRAM / Mapped / NVMe</text>
+  <text x="592" y="284" class="mono" fill="#065F46">Invariants: I1–I5 · Single-Host / UMA</text>
+
+  <!-- Merge Arrows to Shared Engine -->
+  <path d="M 876 118 L 904 118 L 904 166 L 924 166" fill="none" stroke="#1D4ED8" stroke-width="1.8" marker-end="url(#arrBlue)"/>
+  <path d="M 876 248 L 904 248 L 904 198 L 924 198" fill="none" stroke="#047857" stroke-width="1.8" marker-end="url(#arrSage)"/>
+
+  <!-- Card 4: Shared kaze-kit Engine -->
+  <rect x="928" y="84" width="244" height="198" rx="8" fill="#F5F3FF" stroke="#6D28D9" stroke-width="1.5"/>
+  <text x="946" y="110" class="card-h" fill="#4C1D95">Shared kaze-kit Engine</text>
+  <text x="946" y="128" class="sub-plum">Pure Python &gt;= 3.11 stdlib</text>
+  <line x1="946" y1="138" x2="1154" y2="138" stroke="#DDD6FE" stroke-width="1"/>
+
+  <!-- 2x4 Module Pills -->
+  <rect x="946" y="150" width="98" height="24" rx="4" fill="#FFFFFF" stroke="#C4B5FD" stroke-width="1"/>
+  <text x="995" y="166" text-anchor="middle" class="mono" fill="#4C1D95">lock</text>
+  <rect x="1056" y="150" width="98" height="24" rx="4" fill="#FFFFFF" stroke="#C4B5FD" stroke-width="1"/>
+  <text x="1105" y="166" text-anchor="middle" class="mono" fill="#4C1D95">calibrate</text>
+
+  <rect x="946" y="182" width="98" height="24" rx="4" fill="#FFFFFF" stroke="#C4B5FD" stroke-width="1"/>
+  <text x="995" y="198" text-anchor="middle" class="mono" fill="#4C1D95">roofline</text>
+  <rect x="1056" y="182" width="98" height="24" rx="4" fill="#FFFFFF" stroke="#C4B5FD" stroke-width="1"/>
+  <text x="1105" y="198" text-anchor="middle" class="mono" fill="#4C1D95">gate</text>
+
+  <rect x="946" y="214" width="98" height="24" rx="4" fill="#FFFFFF" stroke="#C4B5FD" stroke-width="1"/>
+  <text x="995" y="230" text-anchor="middle" class="mono" fill="#4C1D95">campaign</text>
+  <rect x="1056" y="214" width="98" height="24" rx="4" fill="#FFFFFF" stroke="#C4B5FD" stroke-width="1"/>
+  <text x="1105" y="230" text-anchor="middle" class="mono" fill="#4C1D95">explore</text>
+
+  <rect x="946" y="246" width="98" height="24" rx="4" fill="#FFFFFF" stroke="#C4B5FD" stroke-width="1"/>
+  <text x="995" y="262" text-anchor="middle" class="mono" fill="#4C1D95">profile</text>
+  <rect x="1056" y="246" width="98" height="24" rx="4" fill="#FFFFFF" stroke="#C4B5FD" stroke-width="1"/>
+  <text x="1105" y="262" text-anchor="middle" class="mono" fill="#4C1D95">trace</text>
+
+  <!-- Footer -->
+  <text x="28" y="324" class="sub">Both adapters expose identical JSON control-plane verbs (contract · calibrate · verify · test · bench · serve/workload).</text>
+</svg>

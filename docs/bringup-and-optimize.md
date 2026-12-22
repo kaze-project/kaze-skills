@@ -10,13 +10,7 @@ This guide details how **`kaze-bringup`**, **`kaze-roofline`**, and **`kaze-opti
 
 Goal: produce a mathematically verified, zero-JIT baseline on `main` (`M0`) and freeze the immutable golden logits anchor (`.kaze/anchor/`) once for all downstream optimization and exploration spirals.
 
-```mermaid
-flowchart LR
-    P0["Phase 0 · Setup<br/>detect · doctor · calibrate<br/>10s safetensors probes"] --> P1["Phase 1 · block0<br/>Pure .cu/.c kernels<br/>L0 + sanitizers + G0"]
-    P1 --> P2["Phase 2 · Full Model<br/>Modular scripts/gen/<br/>L1 I1–I5 + Icebreaker"]
-    P2 --> P3["Phase 3 · Truth & Sign-off<br/>Record .kaze/anchor/<br/>Tiered L2 + L3 serve"]
-    P3 --> P4["Phase 4 · Release<br/>kernels.lock.json<br/>results/baseline/ + trace"]
-```
+![kaze-bringup Five-Phase Workflow](./assets/bringup_phases.svg)
 
 ### Key Engineering Rules
 - **Clean Template Start & Minimal Inputs**: Initialize the new model repo from a clean template commit (`rm -rf .git && git init && git add -A && git commit`). The user supplies only minimal facts—**target weights** (plus optional **draft weights**), **runtime** (`kaze-core` or `kaze-edge`), and **offline L2 eval dataset** (e.g., GSM8K/MMLU); the agent autonomously derives model geometry, architecture math, hardware-bounded `max_context`/`max_seqs`, and first-principles `workloads/{serve,guard}.toml`.
@@ -41,7 +35,9 @@ Never judge kernel efficiency against datasheet peaks or an arbitrary global `85
 ### Amdahl Priority Queue & Stage Convergence
 Open operators are ranked strictly by **Amdahl Recoverable End-to-End Gain**:
 
-$$\Delta_{\text{recoverable}, i} = \text{share}_i \times \max\left(0,\; 1 - \frac{T_{\text{regime\_floor}, i}}{T_{\text{actual}, i}}\right)$$
+$$
+\Delta_{\text{recoverable}, i} = \text{share}_i \times \max\left(0,\; 1 - \frac{T_{\text{regime-floor}, i}}{T_{\text{actual}, i}}\right)
+$$
 
 - Standalone tuning skips ops with $\Delta_{\text{recoverable}, i} < 1.0\%$, while still counting all non-`CLOSED` / non-`FUSE-ONLY` residuals toward convergence (preventing fast sub-ms decode graphs from false-converging).
 - **`CONVERGED_PIVOT_TO_EXPLORE`** fires only when total recoverable residual `< 5.0%`, fusable glue share `< 10%`, sync bubble `< 10%`, and zero ops need calibration.
@@ -77,7 +73,10 @@ Every `kaze-kit campaign land` executes inside an isolated scratch tree with str
 
 ### Queueing-Theory Dynamic Concurrency (Figure 2b) & Outer Ralph Epochs (Figure 2c)
 - **Why not spawn 8 parallel workers on 1 GPU?** When serialized GPU queue wait exceeds Prompt Cache TTL (5–15 min), waking workers trigger 200K–400K uncached input cache-bust avalanches. Optimal single-GPU concurrency obeys:
-  $$N_{\text{opt}} \approx 1 + \frac{T_{\text{think}}}{T_{\text{gpu}}}$$
+
+  $$
+  N_{\text{opt}} \approx 1 + \frac{T_{\text{think}}}{T_{\text{gpu}}}
+  $$
   - Macro phase, `#1 op >= 30%`, or $T_{\text{land}} > 4\text{m}$: strict **Solo-First (1 GPU)** + async `kaze-kit campaign land --bg`.
   - Disjoint Micro ops (`< 30%` each) and $T_{\text{land}} \le 4\text{m}$: bounded **Max 2 GPU + 1 pure-CPU** lanes.
   - Multi-GPU ($G \ge 2$): scale linearly up to $G$ pinned GPU lanes.

@@ -26,7 +26,9 @@ verified on multi-dimensional Pareto frontiers.
 
 ## Governing Equation & Complete 4-Track Basis
 
-$$\text{TPS} = \frac{B \cdot \text{AL}}{\max\left(\dfrac{\text{Bytes}_{\text{weight}} + \text{Bytes}_{\text{KV}} + \text{Bytes}_{\text{state}}}{B_{\text{mem}}},\;\dfrac{\text{Active FLOPs}}{F_{\text{comp}}},\;T_{\text{comm}} + T_{\text{sync}} - T_{\text{overlap}}\right)}$$
+$$
+\text{TPS} = \frac{B \cdot \text{AL}}{\max\left(\dfrac{\text{Bytes}_{\text{weight}} + \text{Bytes}_{\text{KV}} + \text{Bytes}_{\text{state}}}{B_{\text{mem}}},\;\dfrac{\text{Active FLOPs}}{F_{\text{comp}}},\;T_{\text{comm}} + T_{\text{sync}} - T_{\text{overlap}}\right)}
+$$
 
 Load ONLY the track playbook(s) relevant to the campaign:
 1. **`compression`** ([tracks/compression.md](./tracks/compression.md)) — Lever 1

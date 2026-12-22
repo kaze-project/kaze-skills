@@ -109,7 +109,14 @@ class TestSkillsHygieneAndIronLaw(unittest.TestCase):
             for rel in REL_LINK_RE.findall(text):
                 target = (doc_path.parent / rel).resolve()
                 self.assertTrue(target.is_file(), f"Broken relative link `./{rel}` in docs/{doc_name}")
-        for svg_name in ("roofline_spiral.svg", "optimize_pipeline.svg", "explore_topology.svg"):
+        for svg_name in (
+            "roofline_spiral.svg",
+            "optimize_pipeline.svg",
+            "explore_topology.svg",
+            "dual_runtime_routing.svg",
+            "bringup_phases.svg",
+            "explore_branch_flow.svg",
+        ):
             svg_path = docs_dir / "assets" / svg_name
             self.assertTrue(svg_path.is_file(), f"Missing docs/assets/{svg_name}")
             ET.fromstring(svg_path.read_text(encoding="utf-8"))
@@ -117,6 +124,30 @@ class TestSkillsHygieneAndIronLaw(unittest.TestCase):
         for rel in REL_LINK_RE.findall(readme_text):
             target = (REPO_ROOT / rel).resolve()
             self.assertTrue(target.is_file(), f"Broken relative link `./{rel}` in README.md")
+
+    def test_github_markdown_math_and_svg_hygiene(self) -> None:
+        """Prevent GitHub cmark-gfm/MathJax escape failures and Mermaid foreignObject clipping."""
+        md_files = (
+            list((REPO_ROOT / "docs").rglob("*.md"))
+            + list((REPO_ROOT / "skills").rglob("*.md"))
+            + [REPO_ROOT / "README.md"]
+        )
+        single_line_math = re.compile(r"\$\$.+\$\$")
+        text_underscore = re.compile(r"\\(?:text|mathrm|textrm|textbf|operatorname)\{[^{}]*_[^{}]*\}")
+        for md in md_files:
+            rel = md.relative_to(REPO_ROOT)
+            text = md.read_text(encoding="utf-8")
+            if md.is_relative_to(REPO_ROOT / "docs"):
+                self.assertNotIn("```mermaid", text, f"Use deterministic vector SVG instead of Mermaid in {rel}")
+            for lineno, line in enumerate(text.splitlines(), 1):
+                self.assertIsNone(
+                    single_line_math.search(line),
+                    f"Single-line $$...$$ breaks GitHub MathJax escapes in {rel}:{lineno}; use multi-line $$ blocks",
+                )
+                self.assertIsNone(
+                    text_underscore.search(line),
+                    f"Underscore inside \\text{{...}} breaks GitHub MathJax in {rel}:{lineno}: {line.strip()}",
+                )
 
     def test_packaging_and_install_sh_hygiene(self) -> None:
         pyproj = (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8")

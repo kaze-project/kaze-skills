@@ -26,14 +26,7 @@
 
 ## 2. Dual-Runtime Routing (`kaze-core` vs. `kaze-edge`)
 
-```mermaid
-flowchart LR
-    M["model.toml<br/>runtime = kaze-core | kaze-edge"] --> D["kaze-kit detect"]
-    D -->|kaze-core · schema v7| C["KazeCoreAdapter<br/>CUDA .cubin · extern:cublaslt/nccl<br/>Call.lane/after · I1–I4"]
-    D -->|kaze-edge · schema edge-1| E["KazeEdgeAdapter<br/>CUDA .cubin + CPU cpu_cabi .so (112B)<br/>5-Tier VRAM/VMM/DRAM/NVMe · I1–I5"]
-    C --> K["Shared kaze-kit Engine<br/>lock · calibrate · roofline · gate · campaign · explore · profile · trace"]
-    E --> K
-```
+![Dual-Runtime Routing (kaze-core vs. kaze-edge)](./assets/dual_runtime_routing.svg)
 
 ---
 

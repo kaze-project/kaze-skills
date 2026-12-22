@@ -1,0 +1,141 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 446" width="1200" height="446" role="img" aria-label="kaze-explore Two-Stage Parallel Tracks and Coupled Integration">
+  <defs>
+    <marker id="arrDark" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 0 1.2 L 9.5 5 L 0 8.8 z" fill="#475569"/>
+    </marker>
+    <marker id="arrPlum" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 0 1.2 L 9.5 5 L 0 8.8 z" fill="#6D28D9"/>
+    </marker>
+    <marker id="arrSage" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 0 1.2 L 9.5 5 L 0 8.8 z" fill="#047857"/>
+    </marker>
+    <style>
+      .title { font-family: Inter, 'Helvetica Neue', Arial, sans-serif; font-size: 17px; font-weight: 700; fill: #0F172A; letter-spacing: -0.2px; }
+      .sub { font-family: Inter, 'Helvetica Neue', Arial, sans-serif; font-size: 11.2px; font-weight: 400; fill: #475569; }
+      .pill { font-family: Inter, 'Helvetica Neue', Arial, sans-serif; font-size: 9.4px; font-weight: 700; letter-spacing: 0.25px; }
+      .card-h { font-family: Inter, 'Helvetica Neue', Arial, sans-serif; font-size: 13px; font-weight: 700; fill: #0F172A; }
+      .card-b { font-family: Inter, 'Helvetica Neue', Arial, sans-serif; font-size: 10.6px; font-weight: 400; fill: #334155; }
+      .card-b-light { font-family: Inter, 'Helvetica Neue', Arial, sans-serif; font-size: 10.8px; font-weight: 400; fill: #E2E8F0; }
+      .card-b-muted { font-family: Inter, 'Helvetica Neue', Arial, sans-serif; font-size: 10.4px; font-weight: 400; fill: #94A3B8; }
+      .mono { font-family: 'JetBrains Mono', Consolas, ui-monospace, monospace; font-size: 10.4px; font-weight: 600; }
+      .edge-lbl { font-family: 'JetBrains Mono', Consolas, ui-monospace, monospace; font-size: 9.8px; font-weight: 600; }
+    </style>
+  </defs>
+
+  <!-- Canvas -->
+  <rect x="0" y="0" width="1200" height="446" fill="#FFFFFF"/>
+  <rect x="1" y="1" width="1198" height="444" rx="8" fill="#FFFFFF" stroke="#E2E8F0" stroke-width="1"/>
+
+  <!-- Header -->
+  <text x="28" y="34" class="title">kaze-explore · Two-Stage Parallel Tracks → Coupled Integration</text>
+  <text x="1172" y="34" text-anchor="end" class="sub">Zero direct mutations to main · Preserved explore branches · 4-way ablation on integrate/&lt;combo&gt;</text>
+  <line x1="28" y1="46" x2="1172" y2="46" stroke="#E2E8F0" stroke-width="1"/>
+
+  <!-- Column Stage Headers -->
+  <text x="118" y="68" text-anchor="middle" class="pill" fill="#64748B">BASELINE</text>
+  <text x="352" y="68" text-anchor="middle" class="pill" fill="#64748B">STAGE 1 · PARALLEL TRACKS</text>
+  <text x="618" y="68" text-anchor="middle" class="pill" fill="#64748B">PRESERVED EVIDENCE</text>
+  <text x="866" y="68" text-anchor="middle" class="pill" fill="#64748B">STAGE 2 · INTEGRATION</text>
+  <text x="1096" y="68" text-anchor="middle" class="pill" fill="#64748B">PROMOTION</text>
+
+  <!-- Column 1: main @ M0* -->
+  <rect x="28" y="184" width="180" height="114" rx="8" fill="#0F172A" stroke="#0F172A" stroke-width="1.4"/>
+  <rect x="42" y="198" width="96" height="20" rx="4" fill="#1E293B"/>
+  <text x="90" y="212" text-anchor="middle" class="mono" fill="#F8FAFC">main @ M0*</text>
+  <text x="42" y="238" class="card-b-light">Saturated Baseline</text>
+  <text x="42" y="256" class="mono" fill="#93C5FD">.kaze/anchor/</text>
+  <text x="42" y="274" class="card-b-muted">Immutable truth</text>
+
+  <!-- Fan-out Spine from M0* to 4 Tracks -->
+  <line x1="208" y1="241" x2="226" y2="241" stroke="#475569" stroke-width="1.8"/>
+  <line x1="226" y1="115" x2="226" y2="367" stroke="#475569" stroke-width="1.8"/>
+  <line x1="226" y1="115" x2="246" y2="115" stroke="#475569" stroke-width="1.8" marker-end="url(#arrDark)"/>
+  <line x1="226" y1="199" x2="246" y2="199" stroke="#475569" stroke-width="1.8" marker-end="url(#arrDark)"/>
+  <line x1="226" y1="283" x2="246" y2="283" stroke="#475569" stroke-width="1.8" marker-end="url(#arrDark)"/>
+  <line x1="226" y1="367" x2="246" y2="367" stroke="#475569" stroke-width="1.8" marker-end="url(#arrDark)"/>
+
+  <!-- Column 2: 4 Parallel Tracks (y = 82, 166, 250, 334; h = 66, w = 204) -->
+  <!-- Track 1 -->
+  <rect x="250" y="82" width="204" height="66" rx="7" fill="#EFF6FF" stroke="#1D4ED8" stroke-width="1.4"/>
+  <text x="264" y="106" class="mono" fill="#1E3A8A">explore/compression</text>
+  <text x="264" y="126" class="card-b">Ph1 Falsify → Ph2 Pareto</text>
+
+  <!-- Track 2 -->
+  <rect x="250" y="166" width="204" height="66" rx="7" fill="#ECFEFF" stroke="#0891B2" stroke-width="1.4"/>
+  <text x="264" y="190" class="mono" fill="#155E75">explore/speculation</text>
+  <text x="264" y="210" class="card-b">Ph1 Falsify → Ph2 Pareto</text>
+
+  <!-- Track 3 -->
+  <rect x="250" y="250" width="204" height="66" rx="7" fill="#FFFBEB" stroke="#B45309" stroke-width="1.4"/>
+  <text x="264" y="274" class="mono" fill="#92400E">explore/sparsity</text>
+  <text x="264" y="294" class="card-b">Ph1 Falsify → Ph2 Pareto</text>
+
+  <!-- Track 4 -->
+  <rect x="250" y="334" width="204" height="66" rx="7" fill="#ECFDF5" stroke="#047857" stroke-width="1.4"/>
+  <text x="264" y="358" class="mono" fill="#065F46">explore/topology</text>
+  <text x="264" y="378" class="card-b">Ph1 Falsify → Ph2 Pareto</text>
+
+  <!-- Arrows from Tracks to Preserved Receipts -->
+  <line x1="454" y1="115" x2="500" y2="115" stroke="#64748B" stroke-width="1.5" marker-end="url(#arrDark)"/>
+  <line x1="454" y1="199" x2="500" y2="199" stroke="#64748B" stroke-width="1.5" marker-end="url(#arrDark)"/>
+  <line x1="454" y1="283" x2="500" y2="283" stroke="#64748B" stroke-width="1.5" marker-end="url(#arrDark)"/>
+  <line x1="454" y1="367" x2="500" y2="367" stroke="#64748B" stroke-width="1.5" marker-end="url(#arrDark)"/>
+
+  <!-- Column 3: Preserved Branch Receipts (x = 504, w = 228, h = 50) -->
+  <rect x="504" y="90" width="228" height="50" rx="6" fill="#F8FAFC" stroke="#CBD5E1" stroke-width="1.2"/>
+  <text x="518" y="111" class="mono" fill="#0F172A">results/explore/compression/</text>
+  <text x="518" y="128" class="sub">preserved branch · single-lever</text>
+
+  <rect x="504" y="174" width="228" height="50" rx="6" fill="#F8FAFC" stroke="#CBD5E1" stroke-width="1.2"/>
+  <text x="518" y="195" class="mono" fill="#0F172A">results/explore/speculation/</text>
+  <text x="518" y="212" class="sub">preserved branch · single-lever</text>
+
+  <rect x="504" y="258" width="228" height="50" rx="6" fill="#F8FAFC" stroke="#CBD5E1" stroke-width="1.2"/>
+  <text x="518" y="279" class="mono" fill="#0F172A">results/explore/sparsity/</text>
+  <text x="518" y="296" class="sub">preserved branch · single-lever</text>
+
+  <rect x="504" y="342" width="228" height="50" rx="6" fill="#F8FAFC" stroke="#CBD5E1" stroke-width="1.2"/>
+  <text x="518" y="363" class="mono" fill="#0F172A">results/explore/topology/</text>
+  <text x="518" y="380" class="sub">preserved branch · single-lever</text>
+
+  <!-- Ordered Replay Arrows into integrate/<combo> -->
+  <!-- Solid for #1 & #2, dashed for optional #3 & #4 -->
+  <path d="M 732 115 L 752 115 L 752 192 L 770 192" fill="none" stroke="#6D28D9" stroke-width="1.6" marker-end="url(#arrPlum)"/>
+  <text x="742" y="109" text-anchor="middle" class="edge-lbl" fill="#5B21B6">#1</text>
+
+  <path d="M 732 199 L 744 199 L 744 222 L 770 222" fill="none" stroke="#6D28D9" stroke-width="1.6" marker-end="url(#arrPlum)"/>
+  <text x="742" y="193" text-anchor="middle" class="edge-lbl" fill="#5B21B6">#2</text>
+
+  <path d="M 732 283 L 744 283 L 744 256 L 770 256" fill="none" stroke="#6D28D9" stroke-width="1.5" stroke-dasharray="4 3" marker-end="url(#arrPlum)"/>
+  <text x="742" y="277" text-anchor="middle" class="edge-lbl" fill="#7C3AED">#3</text>
+
+  <path d="M 732 367 L 752 367 L 752 286 L 770 286" fill="none" stroke="#6D28D9" stroke-width="1.5" stroke-dasharray="4 3" marker-end="url(#arrPlum)"/>
+  <text x="742" y="361" text-anchor="middle" class="edge-lbl" fill="#7C3AED">#4</text>
+
+  <!-- Column 4: integrate/<combo> -->
+  <rect x="774" y="156" width="212" height="170" rx="8" fill="#F5F3FF" stroke="#6D28D9" stroke-width="1.6"/>
+  <rect x="788" y="170" width="144" height="22" rx="4" fill="#EDE9FE"/>
+  <text x="860" y="185" text-anchor="middle" class="mono" fill="#4C1D95">integrate/&lt;combo&gt;</text>
+  <text x="788" y="212" class="card-h">Coupled Integration</text>
+  <text x="788" y="234" class="card-b">• Ordered replay (#1 → #4)</text>
+  <text x="788" y="254" class="card-b">• 4-Way Ablation:</text>
+  <text x="798" y="271" class="mono" fill="#5B21B6">M0 / A / B / A+B</text>
+  <text x="788" y="292" class="card-b">• Coupling audit (1+1 &gt;= 2)</text>
+  <text x="788" y="311" class="card-b">• Full G0–G6 + rollback</text>
+
+  <!-- Human PR Arrow -->
+  <line x1="986" y1="241" x2="1032" y2="241" stroke="#047857" stroke-width="2" marker-end="url(#arrSage)"/>
+  <rect x="989" y="217" width="44" height="18" rx="3" fill="#ECFDF5" stroke="#A7F3D0" stroke-width="1"/>
+  <text x="1011" y="229" text-anchor="middle" class="pill" fill="#065F46">PR</text>
+
+  <!-- Column 5: main @ M1 -->
+  <rect x="1036" y="184" width="136" height="114" rx="8" fill="#ECFDF5" stroke="#047857" stroke-width="1.6"/>
+  <rect x="1048" y="198" width="90" height="20" rx="4" fill="#D1FAE5"/>
+  <text x="1093" y="212" text-anchor="middle" class="mono" fill="#065F46">main @ M1</text>
+  <text x="1048" y="238" class="card-h">New Ceiling</text>
+  <text x="1048" y="258" class="card-b">Re-enter</text>
+  <text x="1048" y="276" class="mono" fill="#065F46">kaze-optimize</text>
+
+  <!-- Footer -->
+  <text x="28" y="429" class="sub">Solid replay arrows (#1–#2): active combo winners · Dashed arrows (#3–#4): optional additional winning tracks in dependency order.</text>
+</svg>

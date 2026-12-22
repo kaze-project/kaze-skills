@@ -4,11 +4,16 @@
 
 ## Governing Equation & MoE Verification Physics
 
-$$\text{TPS} = \frac{\text{AL}}{T_{\text{draft}} + T_{\text{verify}}(M)}$$
+$$
+\text{TPS} = \frac{\text{AL}}{T_{\text{draft}} + T_{\text{verify}}(M)}
+$$
 
 - On **dense** models, widening verification width $M$ amortizes streamed weights cheaply.
 - On **fine-grained sparse MoEs** ($E$ experts, top-$k$), verifying $m$ tokens activates
-  $$E_{\text{active}}(m) \approx E \left(1 - \left(\frac{E - k}{E}\right)^m\right)$$
+
+  $$
+  E_{\text{active}}(m) \approx E \left(1 - \left(\frac{E - k}{E}\right)^m\right)
+  $$
   unique experts per layer—naively widening $M$ often slows net TPS!
 - **Lock the Verification Budget, Branch & Prune Inside It**:
   1. Reassign low-confidence linear tail slots into shallow sibling forks within

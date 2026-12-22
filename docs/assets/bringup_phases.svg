@@ -1,0 +1,87 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 256" width="1200" height="256" role="img" aria-label="kaze-bringup 5-Phase Workflow">
+  <defs>
+    <marker id="arrDark" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 0 1.2 L 9.5 5 L 0 8.8 z" fill="#475569"/>
+    </marker>
+    <style>
+      .title { font-family: Inter, 'Helvetica Neue', Arial, sans-serif; font-size: 17px; font-weight: 700; fill: #0F172A; letter-spacing: -0.2px; }
+      .sub { font-family: Inter, 'Helvetica Neue', Arial, sans-serif; font-size: 11.2px; font-weight: 400; fill: #475569; }
+      .pill { font-family: Inter, 'Helvetica Neue', Arial, sans-serif; font-size: 9.6px; font-weight: 700; letter-spacing: 0.3px; }
+      .card-h { font-family: Inter, 'Helvetica Neue', Arial, sans-serif; font-size: 13px; font-weight: 700; fill: #0F172A; }
+      .card-b { font-family: Inter, 'Helvetica Neue', Arial, sans-serif; font-size: 10.8px; font-weight: 400; fill: #334155; }
+      .mono { font-family: 'JetBrains Mono', Consolas, ui-monospace, monospace; font-size: 10.2px; font-weight: 600; }
+    </style>
+  </defs>
+
+  <!-- Canvas -->
+  <rect x="0" y="0" width="1200" height="256" fill="#FFFFFF"/>
+  <rect x="1" y="1" width="1198" height="254" rx="8" fill="#FFFFFF" stroke="#E2E8F0" stroke-width="1"/>
+
+  <!-- Header -->
+  <text x="28" y="34" class="title">kaze-bringup · Five-Phase Workflow (0 → 1)</text>
+  <text x="1172" y="34" text-anchor="end" class="sub">Zero-JIT verified baseline on main (M0) with immutable SHA-256 golden logits anchor</text>
+  <line x1="28" y1="46" x2="1172" y2="46" stroke="#E2E8F0" stroke-width="1"/>
+
+  <!-- 5 Cards: x = 28, 262, 496, 730, 964 (w=208, gap=26, right=1172) -->
+
+  <!-- Phase 0 -->
+  <rect x="28" y="66" width="208" height="152" rx="8" fill="#EFF6FF" stroke="#1D4ED8" stroke-width="1.4"/>
+  <rect x="42" y="80" width="76" height="20" rx="4" fill="#DBEAFE"/>
+  <text x="80" y="94" text-anchor="middle" class="pill" fill="#1E40AF">PHASE 0</text>
+  <text x="42" y="120" class="card-h">Setup &amp; Probe</text>
+  <text x="42" y="142" class="mono" fill="#1E40AF">detect · doctor · cal</text>
+  <text x="42" y="164" class="card-b">• 10s safetensors probes</text>
+  <text x="42" y="182" class="card-b">• Derive geometry &amp; limits</text>
+  <text x="42" y="200" class="card-b">• Lock serve &amp; guard.toml</text>
+
+  <line x1="236" y1="142" x2="258" y2="142" stroke="#475569" stroke-width="1.8" marker-end="url(#arrDark)"/>
+
+  <!-- Phase 1 -->
+  <rect x="262" y="66" width="208" height="152" rx="8" fill="#ECFEFF" stroke="#0891B2" stroke-width="1.4"/>
+  <rect x="276" y="80" width="76" height="20" rx="4" fill="#CFFAFE"/>
+  <text x="314" y="94" text-anchor="middle" class="pill" fill="#155E75">PHASE 1</text>
+  <text x="276" y="120" class="card-h">block0 Kernels</text>
+  <text x="276" y="142" class="mono" fill="#155E75">Pure .cu / .c ops</text>
+  <text x="276" y="164" class="card-b">• L0 FP32/64 unit math</text>
+  <text x="276" y="182" class="card-b">• mem / sync / racecheck</text>
+  <text x="276" y="200" class="card-b">• G0 verify --check-abi</text>
+
+  <line x1="470" y1="142" x2="492" y2="142" stroke="#475569" stroke-width="1.8" marker-end="url(#arrDark)"/>
+
+  <!-- Phase 2 -->
+  <rect x="496" y="66" width="208" height="152" rx="8" fill="#ECFDF5" stroke="#047857" stroke-width="1.4"/>
+  <rect x="510" y="80" width="76" height="20" rx="4" fill="#D1FAE5"/>
+  <text x="548" y="94" text-anchor="middle" class="pill" fill="#065F46">PHASE 2</text>
+  <text x="510" y="120" class="card-h">Full Model Wiring</text>
+  <text x="510" y="142" class="mono" fill="#065F46">Modular scripts/gen/</text>
+  <text x="510" y="164" class="card-b">• L1 invariants (I1–I5)</text>
+  <text x="510" y="182" class="card-b">• Span-verified Icebreaker</text>
+  <text x="510" y="200" class="card-b">• Zero-JIT CUDA Graph</text>
+
+  <line x1="704" y1="142" x2="726" y2="142" stroke="#475569" stroke-width="1.8" marker-end="url(#arrDark)"/>
+
+  <!-- Phase 3 -->
+  <rect x="730" y="66" width="208" height="152" rx="8" fill="#FFFBEB" stroke="#B45309" stroke-width="1.4"/>
+  <rect x="744" y="80" width="76" height="20" rx="4" fill="#FEF3C7"/>
+  <text x="782" y="94" text-anchor="middle" class="pill" fill="#92400E">PHASE 3</text>
+  <text x="744" y="120" class="card-h">Truth &amp; Sign-off</text>
+  <text x="744" y="142" class="mono" fill="#92400E">Record .kaze/anchor/</text>
+  <text x="744" y="164" class="card-b">• Freeze golden logits</text>
+  <text x="744" y="182" class="card-b">• Tiered L2 accuracy eval</text>
+  <text x="744" y="200" class="card-b">• L3 live serve smoke</text>
+
+  <line x1="938" y1="142" x2="960" y2="142" stroke="#475569" stroke-width="1.8" marker-end="url(#arrDark)"/>
+
+  <!-- Phase 4 -->
+  <rect x="964" y="66" width="208" height="152" rx="8" fill="#F5F3FF" stroke="#6D28D9" stroke-width="1.4"/>
+  <rect x="978" y="80" width="76" height="20" rx="4" fill="#EDE9FE"/>
+  <text x="1016" y="94" text-anchor="middle" class="pill" fill="#5B21B6">PHASE 4</text>
+  <text x="978" y="120" class="card-h">Release Baseline</text>
+  <text x="978" y="142" class="mono" fill="#5B21B6">kernels.lock.json</text>
+  <text x="978" y="164" class="card-b">• Commit results/baseline/</text>
+  <text x="978" y="182" class="card-b">• Baseline Roofline audit</text>
+  <text x="978" y="200" class="card-b">• Emit report + trace</text>
+
+  <!-- Footer -->
+  <text x="28" y="241" class="sub">Fail-closed progression: every phase must pass its offline/hardware gate before advancing to the next stage.</text>
+</svg>

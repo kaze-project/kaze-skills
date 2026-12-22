@@ -24,7 +24,9 @@ Separating `kaze-explore` from `kaze-optimize` keeps `main` permanently clean, f
 
 Every autoregressive or speculative inference step is governed by one physical equation (Figure 3a):
 
-$$\text{TPS} = \frac{B \cdot \text{AL}}{\max\left(\dfrac{\text{Bytes}_{\text{weight}} + \text{Bytes}_{\text{KV}} + \text{Bytes}_{\text{state}}}{B_{\text{mem}}},\;\dfrac{\text{Active FLOPs}}{F_{\text{comp}}},\;T_{\text{comm}} + T_{\text{sync}} - T_{\text{overlap}}\right)}$$
+$$
+\text{TPS} = \frac{B \cdot \text{AL}}{\max\left(\dfrac{\text{Bytes}_{\text{weight}} + \text{Bytes}_{\text{KV}} + \text{Bytes}_{\text{state}}}{B_{\text{mem}}},\;\dfrac{\text{Active FLOPs}}{F_{\text{comp}}},\;T_{\text{comm}} + T_{\text{sync}} - T_{\text{overlap}}\right)}
+$$
 
 With hardware limits ($B_{\text{mem}}, F_{\text{comp}}$) already saturated by `kaze-optimize`, **there are mathematically only 4 orthogonal physical levers** that move the Roofline:
 
@@ -43,26 +45,7 @@ Every algorithmic idea maps cleanly onto one of these 4 tracks—zero overlap, z
 
 The natural lifecycle of `kaze-explore` has two sequential stages (Figure 3b), branching from the Roofline-saturated baseline on `main` (`M0*`, shown as `M0` in Figure 3 for brevity) and preserving **both** every individual `explore/<topic>` branch **and** the combined `integrate/<combo>` branch:
 
-```mermaid
-flowchart LR
-    M0["main @ M0*<br/>Saturated Baseline + .kaze/anchor/"]
-    M0 --> T1["explore/compression<br/>Ph1 Falsify -> Ph2 Pareto"]
-    M0 --> T2["explore/speculation<br/>Ph1 Falsify -> Ph2 Pareto"]
-    M0 --> T3["explore/sparsity<br/>Ph1 Falsify -> Ph2 Pareto"]
-    M0 --> T4["explore/topology<br/>Ph1 Falsify -> Ph2 Pareto"]
-
-    T1 -->|preserved branch| T1P["results/explore/compression/"]
-    T2 -->|preserved branch| T2P["results/explore/speculation/"]
-    T3 -->|preserved branch| T3P["results/explore/sparsity/"]
-    T4 -->|preserved branch| T4P["results/explore/topology/"]
-
-    T1 -->|replay #1| INT["integrate/&lt;combo&gt;<br/>4-Way Ablation (M0 / A / B / A+B)<br/>Coupling Audit · Full G0–G6"]
-    T2 -->|replay #2| INT
-    T3 -.->|replay #3| INT
-    T4 -.->|replay #4| INT
-
-    INT -->|Human PR| M1["main @ M1<br/>New Ceiling -> Re-enter kaze-optimize"]
-```
+![Two-Stage Parallel Tracks and Coupled Integration](./assets/explore_branch_flow.svg)
 
 ### Stage 1: Parallel Track Exploration (`explore/<topic>`)
 

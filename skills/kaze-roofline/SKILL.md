@@ -61,7 +61,9 @@ Do **NOT** use a flat global `85%` cutoff. Classify each op by its physical regi
 
 Rank all remaining `OPEN` ops strictly by **Amdahl Recoverable E2E Gain**:
 
-$$\Delta_{\text{recoverable}, i} = \text{share}_i \times \left(1 - \frac{T_{\text{regime\_floor}, i}}{T_{\text{actual}, i}}\right)$$
+$$
+\Delta_{\text{recoverable}, i} = \text{share}_i \times \left(1 - \frac{T_{\text{regime-floor}, i}}{T_{\text{actual}, i}}\right)
+$$
 
 - Skip standalone tuning whenever $\Delta_{\text{recoverable}, i} < 1.0\%$.
 - Recommend **Solo-First** whenever the top open op accounts for `> 50%` of step time.

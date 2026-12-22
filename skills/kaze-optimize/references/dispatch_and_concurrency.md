@@ -6,7 +6,9 @@ For a worker with non-GPU work $T_{\text{think}}$ (LLM reasoning, NCU review,
 editing, compiling, `static-audit`) and serialized GPU work $T_{\text{gpu}}$
 (local test + amortized `land`), optimal single-GPU concurrency is:
 
-$$N_{\text{opt}} \approx 1 + \frac{T_{\text{think}}}{T_{\text{gpu}}}$$
+$$
+N_{\text{opt}} \approx 1 + \frac{T_{\text{think}}}{T_{\text{gpu}}}
+$$
 
 Exceeding $N_{\text{opt}}$ causes queue wait to exceed Prompt Cache TTL (5–15m),
 triggering 200K–400K uncached input cache-bust avalanches on every wakeup.

@@ -4,8 +4,8 @@
 Runs isolated child processes with cold L2 flush (>= 8x L2) to measure:
   1. Practical VRAM bandwidth across R/W ratios (0R/100W .. 100R/0W) & working-set sweep
   2. Practical Tensor Core GEMM TFLOPS/TOPS across M shapes via built-in cuBLASLt
-     (BF16, FP16, INT8 IMMA, FP8 fast-accum on SM89+) and optionally cutlass_profiler
-     (adds NVFP4 ue4m3 / sf_vec_size=16)
+     (BF16, FP16, INT8 IMMA, FP8 fast-accum on SM89+, and native NVFP4 E2M1 +
+     VEC16_UE4M3 on SM100+ / CUDA 12.8+) and optionally cutlass_profiler
   3. CUDA Graph per-node / standalone launch overhead, L2/VRAM gather ceilings,
      and sustained Tensor Core TDP SM clock
   4. Optional nvbandwidth (D2D/H2D/D2H) and nccl-tests (AllReduce alpha/algbw/busbw)
@@ -556,7 +556,7 @@ def add_calibrate_args(ap: argparse.ArgumentParser) -> None:
     ap.add_argument(
         "--dtypes",
         default="bf16,fp16,int8,fp8",
-        help="Comma-separated GEMM dtypes (cuBLASLt: bf16,fp16,int8,fp8; cutlass_profiler adds nvfp4)",
+        help="Comma-separated GEMM dtypes (cuBLASLt: bf16,fp16,int8,fp8, plus auto nvfp4 on SM100+)",
     )
     ap.add_argument("--nccl-gpus", type=int, default=0, help="Run nccl-tests all_reduce_perf over N GPUs if > 1")
 
@@ -640,21 +640,27 @@ def run_calibrate(args: argparse.Namespace) -> int:
             gemm_sol: dict = {}
             if gemm_available:
                 print(f"[3/5] Sweeping cuBLASLt Tensor Core GEMM (M={args.gemm_m}, N={gn}, K={gk})...", file=sys.stderr)
-                gm_cmd = [str(gm_bin), "--gpu", "0", "--m-list", args.gemm_m, "--n", str(gn), "--k", str(gk)]
-                if effective_dtypes:
-                    gm_cmd += ["--dtypes", ",".join(effective_dtypes)]
-                r_gm = run(
-                    gm_cmd,
-                    timeout=300,
-                    env=child_env,
-                )
-                if r_gm.returncode == 0 and r_gm.stdout.strip():
-                    try:
-                        gemm_sol = json.loads(r_gm.stdout).get("gemm_sol_tflops", {})
-                    except json.JSONDecodeError as exc:
-                        print(f"warn: gemm_bench emitted invalid JSON ({exc}); skipping", file=sys.stderr)
-                else:
-                    print(f"warn: gemm_bench failed: {r_gm.stderr.strip()}", file=sys.stderr)
+                def _run_gemm_sweep(dtypes_list: list[str]) -> dict | None:
+                    cmd = [str(gm_bin), "--gpu", "0", "--m-list", args.gemm_m, "--n", str(gn), "--k", str(gk)]
+                    if dtypes_list:
+                        cmd += ["--dtypes", ",".join(dtypes_list)]
+                    proc = run(cmd, timeout=300, env=child_env)
+                    if proc.returncode == 0 and proc.stdout.strip():
+                        try:
+                            return json.loads(proc.stdout).get("gemm_sol_tflops", {})
+                        except json.JSONDecodeError as exc:
+                            print(f"warn: gemm_bench emitted invalid JSON ({exc})", file=sys.stderr)
+                            return None
+                    print(f"warn: gemm_bench failed: {proc.stderr.strip()}", file=sys.stderr)
+                    return None
+
+                parsed_gemm = _run_gemm_sweep(effective_dtypes)
+                if parsed_gemm is None and "nvfp4" in effective_dtypes:
+                    fallback_dtypes = [d for d in effective_dtypes if d != "nvfp4"]
+                    if fallback_dtypes:
+                        print("warn: retrying cuBLASLt GEMM sweep without nvfp4...", file=sys.stderr)
+                        parsed_gemm = _run_gemm_sweep(fallback_dtypes)
+                gemm_sol = parsed_gemm or {}
             else:
                 print("[3/5] Skipping built-in cuBLASLt GEMM sweep.", file=sys.stderr)
 

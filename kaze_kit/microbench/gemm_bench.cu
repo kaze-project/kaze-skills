@@ -1,8 +1,10 @@
 // Practical Tensor Core GEMM ceiling microbenchmark via cuBLASLt.
 // Measures achievable TFLOPS/TOPS across M shapes (e.g., M=16..8192) for BF16,
-// FP16, INT8 (IMMA), and (on SM89+) FP8 E4M3 with cold L2 flush before every
-// timed launch. Adapts buffer sizing safely for consumer/workstation GPUs and
-// aarch64 UMA SoCs. Also provides --burn-ms for sustained Tensor Core TDP clock.
+// FP16, INT8 (IMMA), (on SM89+) FP8 E4M3, and (on SM100+ / CUDA 12.8+) native
+// NVFP4 (E2M1 + VEC16_UE4M3) with cold L2 flush before every timed launch.
+// Adapts buffer sizing safely for consumer/workstation GPUs and aarch64 UMA
+// SoCs, degrading gracefully per-dtype if any format is unsupported at runtime.
+// Also provides --burn-ms for sustained Tensor Core TDP clock.
 //
 // Build: nvcc -O3 -arch=sm_XX gemm_bench.cu -lcublasLt -o gemm_bench
 
@@ -270,11 +272,16 @@ static GemmResult run_gemm_shape(cublasLtHandle_t lt, const GemmSpec& sp,
   int32_t alpha_i = 1, beta_i = 0;
   const void* alpha_ptr = (sp.scale_type == CUDA_R_32I) ? (const void*)&alpha_i : (const void*)&alpha_f;
   const void* beta_ptr = (sp.scale_type == CUDA_R_32I) ? (const void*)&beta_i : (const void*)&beta_f;
-  cudaEvent_t ev0, ev1;
-  CUDA_CHECK(cudaEventCreate(&ev0));
-  CUDA_CHECK(cudaEventCreate(&ev1));
+  cudaEvent_t ev0 = nullptr, ev1 = nullptr;
+  if (cudaEventCreate(&ev0) != cudaSuccess || cudaEventCreate(&ev1) != cudaSuccess) {
+    cudaGetLastError();
+    if (ev0) (void)cudaEventDestroy(ev0);
+    if (ev1) (void)cudaEventDestroy(ev1);
+    cleanup();
+    return res;
+  }
 
-  // Pick fastest heuristic algo under cold-L2 conditions (2 timed runs, checking status).
+  // Pick fastest heuristic algo under cold-L2 conditions (2 timed runs, strictly non-fatal).
   auto pick_best_algo = [&]() -> int {
     int best_idx = -1;
     float best_ms = 1e30f;
@@ -282,32 +289,42 @@ static GemmResult run_gemm_shape(cublasLtHandle_t lt, const GemmSpec& sp,
       cublasStatus_t st = cublasLtMatmul(
           lt, desc, alpha_ptr, dB, layA, dA, layB, beta_ptr, dC, layC, dC, layC,
           &algos[a].algo, dWs, ws_bytes, 0);
-      if (st != CUBLAS_STATUS_SUCCESS) continue;
+      if (st != CUBLAS_STATUS_SUCCESS) {
+        (void)cudaGetLastError();
+        continue;
+      }
       if (cudaDeviceSynchronize() != cudaSuccess) {
-        cudaGetLastError();
+        (void)cudaGetLastError();
         continue;
       }
       bool algo_ok = true;
       float total_ms = 0.0f;
       for (int r = 0; r < 2; ++r) {
         k_flush_l2<<<flush_grid, 256>>>(dFlush, flush_elems, dFlushSink);
-        CUDA_CHECK(cudaGetLastError());
-        CUDA_CHECK(cudaEventRecord(ev0));
+        if (cudaGetLastError() != cudaSuccess || cudaEventRecord(ev0) != cudaSuccess) {
+          (void)cudaGetLastError();
+          algo_ok = false;
+          break;
+        }
         cublasStatus_t st_r = cublasLtMatmul(
             lt, desc, alpha_ptr, dB, layA, dA, layB, beta_ptr, dC, layC, dC, layC,
             &algos[a].algo, dWs, ws_bytes, 0);
         if (st_r != CUBLAS_STATUS_SUCCESS) {
+          (void)cudaGetLastError();
           algo_ok = false;
           break;
         }
-        CUDA_CHECK(cudaEventRecord(ev1));
-        if (cudaEventSynchronize(ev1) != cudaSuccess) {
-          cudaGetLastError();
+        if (cudaEventRecord(ev1) != cudaSuccess || cudaEventSynchronize(ev1) != cudaSuccess) {
+          (void)cudaGetLastError();
           algo_ok = false;
           break;
         }
         float rep_ms = 0.0f;
-        CUDA_CHECK(cudaEventElapsedTime(&rep_ms, ev0, ev1));
+        if (cudaEventElapsedTime(&rep_ms, ev0, ev1) != cudaSuccess) {
+          (void)cudaGetLastError();
+          algo_ok = false;
+          break;
+        }
         total_ms += rep_ms;
       }
       if (algo_ok && total_ms < best_ms) {
@@ -337,23 +354,27 @@ static GemmResult run_gemm_shape(cublasLtHandle_t lt, const GemmSpec& sp,
     if (burn_ms > 0) {
       // Launch 12 back-to-back GEMMs per event sync so host bubbles never under-heat TDP.
       const int kBurnBatch = 12;
-      bool burn_ok = true;
-      CUDA_CHECK(cudaEventRecord(ev0));
+      bool burn_ok = (cudaEventRecord(ev0) == cudaSuccess);
+      if (!burn_ok) (void)cudaGetLastError();
       float elapsed = 0.0f;
-      while (elapsed < (float)burn_ms) {
+      while (burn_ok && elapsed < (float)burn_ms) {
         for (int b = 0; b < kBurnBatch; ++b) {
           cublasStatus_t st_b = cublasLtMatmul(
               lt, desc, alpha_ptr, dB, layA, dA, layB, beta_ptr, dC, layC, dC, layC,
               &algos[best_idx].algo, dWs, ws_bytes, 0);
           if (st_b != CUBLAS_STATUS_SUCCESS) {
+            (void)cudaGetLastError();
             burn_ok = false;
             break;
           }
         }
         if (!burn_ok) break;
-        CUDA_CHECK(cudaEventRecord(ev1));
-        CUDA_CHECK(cudaEventSynchronize(ev1));
-        CUDA_CHECK(cudaEventElapsedTime(&elapsed, ev0, ev1));
+        if (cudaEventRecord(ev1) != cudaSuccess || cudaEventSynchronize(ev1) != cudaSuccess ||
+            cudaEventElapsedTime(&elapsed, ev0, ev1) != cudaSuccess) {
+          (void)cudaGetLastError();
+          burn_ok = false;
+          break;
+        }
       }
       if (burn_ok) {
         res.p50_ms = (double)elapsed;
@@ -365,20 +386,31 @@ static GemmResult run_gemm_shape(cublasLtHandle_t lt, const GemmSpec& sp,
       bool sweep_ok = true;
       for (int i = 0; i < warmup + iters; ++i) {
         k_flush_l2<<<flush_grid, 256>>>(dFlush, flush_elems, dFlushSink);
-        CUDA_CHECK(cudaGetLastError());
-        CUDA_CHECK(cudaEventRecord(ev0));
+        if (cudaGetLastError() != cudaSuccess || cudaEventRecord(ev0) != cudaSuccess) {
+          (void)cudaGetLastError();
+          sweep_ok = false;
+          break;
+        }
         cublasStatus_t st_s = cublasLtMatmul(
             lt, desc, alpha_ptr, dB, layA, dA, layB, beta_ptr, dC, layC, dC, layC,
             &algos[best_idx].algo, dWs, ws_bytes, 0);
         if (st_s != CUBLAS_STATUS_SUCCESS) {
+          (void)cudaGetLastError();
           sweep_ok = false;
           break;
         }
-        CUDA_CHECK(cudaEventRecord(ev1));
-        CUDA_CHECK(cudaEventSynchronize(ev1));
+        if (cudaEventRecord(ev1) != cudaSuccess || cudaEventSynchronize(ev1) != cudaSuccess) {
+          (void)cudaGetLastError();
+          sweep_ok = false;
+          break;
+        }
         if (i >= warmup) {
           float ms = 0.0f;
-          CUDA_CHECK(cudaEventElapsedTime(&ms, ev0, ev1));
+          if (cudaEventElapsedTime(&ms, ev0, ev1) != cudaSuccess) {
+            (void)cudaGetLastError();
+            sweep_ok = false;
+            break;
+          }
           samples.push_back((double)ms);
         }
       }
@@ -392,8 +424,8 @@ static GemmResult run_gemm_shape(cublasLtHandle_t lt, const GemmSpec& sp,
     }
   }
 
-  CUDA_CHECK(cudaEventDestroy(ev0));
-  CUDA_CHECK(cudaEventDestroy(ev1));
+  (void)cudaEventDestroy(ev0);
+  (void)cudaEventDestroy(ev1);
   cleanup();
   return res;
 }
@@ -615,8 +647,9 @@ int main(int argc, char** argv) {
       exit_code = 1;
     }
   } else {
-    printf("{\n  \"source\": \"cublasLt\",\n  \"gemm_sol_tflops\": {\n");
-    bool first_dt = true;
+    // Buffer completed per-dtype results before printing so any late dtype failure (e.g.
+    // unsupported/sticky nvfp4 on a specific driver) never truncates stdout JSON.
+    std::vector<std::pair<std::string, std::vector<GemmResult>>> completed;
     for (const auto& sp : specs) {
       if (cc < sp.min_cc) continue;
       if (!dtype_allowed(dtype_filter, sp.name)) continue;
@@ -628,10 +661,16 @@ int main(int argc, char** argv) {
                                       warmup, iters, 0);
         if (r.ok) ok_rows.push_back(r);
       }
-      if (ok_rows.empty()) continue;
-      if (!first_dt) printf(",\n");
-      first_dt = false;
-      printf("    \"%s\": {\n      \"gemm\": [\n", sp.name);
+      if (!ok_rows.empty()) {
+        completed.push_back({sp.name, std::move(ok_rows)});
+      }
+    }
+    printf("{\n  \"source\": \"cublasLt\",\n  \"gemm_sol_tflops\": {\n");
+    for (size_t di = 0; di < completed.size(); ++di) {
+      const auto& dt_name = completed[di].first;
+      const auto& ok_rows = completed[di].second;
+      if (di > 0) printf(",\n");
+      printf("    \"%s\": {\n      \"gemm\": [\n", dt_name.c_str());
       for (size_t i = 0; i < ok_rows.size(); ++i) {
         const auto& r = ok_rows[i];
         printf("        {\"m\": %d, \"n\": %d, \"k\": %d, \"tflops\": %.2f, \"p50_ms\": %.4f, \"source\": \"cublasLt\", \"l2_flush\": \"cold\"}%s\n",
@@ -640,17 +679,18 @@ int main(int argc, char** argv) {
       printf("      ]\n    }");
     }
     printf("\n  }\n}\n");
+    fflush(stdout);
   }
 
-  cublasLtDestroy(lt);
-  CUDA_CHECK(cudaFree(dScale));
-  CUDA_CHECK(cudaFree(dFlushSink));
-  CUDA_CHECK(cudaFree(dFlush));
-  CUDA_CHECK(cudaFree(dSfB));
-  CUDA_CHECK(cudaFree(dSfA));
-  CUDA_CHECK(cudaFree(dWs));
-  CUDA_CHECK(cudaFree(dC));
-  CUDA_CHECK(cudaFree(dB));
-  CUDA_CHECK(cudaFree(dA));
+  (void)cublasLtDestroy(lt);
+  (void)cudaFree(dScale);
+  (void)cudaFree(dFlushSink);
+  (void)cudaFree(dFlush);
+  (void)cudaFree(dSfB);
+  (void)cudaFree(dSfA);
+  (void)cudaFree(dWs);
+  (void)cudaFree(dC);
+  (void)cudaFree(dB);
+  (void)cudaFree(dA);
   return exit_code;
 }

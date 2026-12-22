@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import json
 import os
 from pathlib import Path
@@ -539,6 +540,39 @@ class TestLockAndCrossProcessMutualExclusion(unittest.TestCase):
             self.assertEqual(q["processes"][0]["pid"], "4215")
             self.assertIsNone(q["processes"][0]["used_mib"])
 
+    def test_run_with_lease_readonly_sandbox_erofs_eacces(self) -> None:
+        from kaze_kit.lock import PARENT_LEASE_ENV, ensure_lockfiles
+
+        real_open = os.open
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td)
+            ensure_lockfiles(p, [0], host_bench=False)
+            for err_no in (errno.EROFS, errno.EACCES, errno.EPERM):
+                def _ro_open(path: str, flags: int, mode: int = 0o777, *, _err: int = err_no) -> int:
+                    if ".lease_" in os.path.basename(str(path)):
+                        raise PermissionError(_err, os.strerror(_err))
+                    return real_open(path, flags, mode)
+
+                child_script = (
+                    "import os, sys\n"
+                    f"assert {PARENT_LEASE_ENV!r} not in os.environ\n"
+                    "print('ro_sandbox_ok')\n"
+                )
+                with patch("kaze_kit.lock.os.open", side_effect=_ro_open):
+                    rc = run_with_lease(p, [sys.executable, "-B", "-c", child_script], [0])
+                self.assertEqual(rc, 0, f"run_with_lease failed under errno={err_no}")
+
+            # Non-permission errors (e.g. ENOSPC) must still propagate rather than silently degrading.
+            def _enospc_open(path: str, flags: int, mode: int = 0o777) -> int:
+                if ".lease_" in os.path.basename(str(path)):
+                    raise OSError(errno.ENOSPC, "No space left on device")
+                return real_open(path, flags, mode)
+
+            with patch("kaze_kit.lock.os.open", side_effect=_enospc_open):
+                with self.assertRaises(OSError) as cm:
+                    run_with_lease(p, [sys.executable, "-B", "-c", "pass"], [0])
+                self.assertEqual(cm.exception.errno, errno.ENOSPC)
+
 
 class TestGatesAntiGoodhartV1Contract(unittest.TestCase):
     def test_bench_compare_anti_goodhart_fail_closed_v1(self) -> None:
@@ -726,6 +760,45 @@ class TestGatesAntiGoodhartV1Contract(unittest.TestCase):
             (p / "tests" / "unit" / "test_script_only.py").write_text("print('direct-ok')\n", encoding="utf-8")
             v_g1 = run_g1_unit(p, cpu_only=True)
             self.assertTrue(v_g1.passed, v_g1.reason)
+
+    def test_run_g0_static_forwards_kernels_flag(self) -> None:
+        class _FakeAdapter:
+            runtime_name = "kaze-edge"
+
+            def cmd_verify(self, *_a, **_kw) -> list[str]:
+                return ["fake", "verify"]
+
+            def run_json(self, cmd: list[str], **_kw) -> CommandResult:
+                return CommandResult(cmd, 0, '{"pass":true}', "", {"pass": True})
+
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td)
+            (p / "scripts").mkdir(parents=True)
+            captured = p / "captured_args.json"
+            (p / "scripts" / "check.py").write_text(
+                "import json, pathlib, sys\n"
+                "# supports --repo-root --manifest --kernels\n"
+                f"pathlib.Path({str(captured)!r}).write_text(json.dumps(sys.argv[1:]), encoding='utf-8')\n",
+                encoding="utf-8",
+            )
+            manifest = p / "m.json"
+            manifest.write_text("{}", encoding="utf-8")
+            custom_kernels = p / "custom_kernels"
+            custom_kernels.mkdir()
+
+            v = run_g0_static(p, _FakeAdapter(), manifest, custom_kernels)  # type: ignore[arg-type]
+            self.assertTrue(v.passed, v.reason)
+            argv = json.loads(captured.read_text(encoding="utf-8"))
+            self.assertIn("--kernels", argv)
+            self.assertEqual(argv[argv.index("--kernels") + 1], str(custom_kernels.resolve()))
+
+            # When kernels_dir does not exist, --kernels must NOT be forwarded.
+            captured.unlink()
+            missing_kernels = p / "nonexistent_kernels"
+            v2 = run_g0_static(p, _FakeAdapter(), manifest, missing_kernels)  # type: ignore[arg-type]
+            self.assertTrue(v2.passed, v2.reason)
+            argv2 = json.loads(captured.read_text(encoding="utf-8"))
+            self.assertNotIn("--kernels", argv2)
 
 
 class TestFourModalRooflineAndCalibrate(unittest.TestCase):

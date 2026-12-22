@@ -374,6 +374,8 @@ def run_g0_static(
             chk_args += ["--repo-root", str(repo.resolve())]
         if "--manifest" in chk_text and manifest.is_file():
             chk_args += ["--manifest", str(manifest.resolve())]
+        if "--kernels" in chk_text and kernels_dir.exists():
+            chk_args += ["--kernels", str(kernels_dir.resolve())]
         if profile and "--profile" in chk_text:
             chk_args += ["--profile", profile]
         if adapter.runtime_name == "kaze-edge":

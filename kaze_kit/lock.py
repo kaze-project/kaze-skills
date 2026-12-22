@@ -413,11 +413,17 @@ def _verified_parent_lease_locks(main_repo: Path) -> set[str]:
 
 
 @contextmanager
-def _publish_parent_lease(repo: Path, held_paths: list[Path]) -> Iterator[str]:
+def _publish_parent_lease(repo: Path, held_paths: list[Path]) -> Iterator[str | None]:
     """Write a private `0o600` nonce token file under `.kaze/locks/` so verified child processes avoid self-deadlock."""
     main_repo = resolve_main_repo(repo)
     lock_dir = main_repo / KAZE_DIR / LOCK_SUBDIR
-    lock_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        lock_dir.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        if exc.errno in (errno.EACCES, errno.EPERM, errno.EROFS):
+            yield None
+            return
+        raise
     pid = os.getpid()
     nonce = secrets.token_hex(32)
     all_locks = sorted({str(p) for p in held_paths} | _verified_parent_lease_locks(main_repo))
@@ -440,6 +446,11 @@ def _publish_parent_lease(repo: Path, held_paths: list[Path]) -> Iterator[str]:
             break
         except FileExistsError:
             continue
+        except OSError as exc:
+            if exc.errno in (errno.EACCES, errno.EPERM, errno.EROFS):
+                yield None
+                return
+            raise
     if token_path is None or fd < 0:
         raise RuntimeError(f"Failed to create private lease token file under {lock_dir}")
 
@@ -732,7 +743,8 @@ def run_with_lease(
 
             with _publish_parent_lease(repo, held_paths) as parent_lease_val:
                 child_env = strip_lease_env()
-                child_env[PARENT_LEASE_ENV] = parent_lease_val
+                if parent_lease_val is not None:
+                    child_env[PARENT_LEASE_ENV] = parent_lease_val
                 popen_kwargs: dict[str, Any] = {"env": child_env}
                 if os.name == "posix":
                     popen_kwargs["start_new_session"] = True

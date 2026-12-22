@@ -34,7 +34,7 @@ from typing import Any, Iterator
 
 from . import ANCHOR_SUBDIR, KAZE_DIR, LOCK_SUBDIR, MACHINE_FILE
 from .adapters import detect_runtime, get_adapter
-from .gate import repo_python, run_g0_static, run_g2_fast_correctness, run_g3_g4_abba
+from .gate import repo_python, run_g0_static, run_g2_fast_correctness, run_g3_g4_abba, validate_edge_workload
 from .lock import (
     _acquire_one,
     _pid_alive,
@@ -440,6 +440,9 @@ def init_campaign(
 ) -> dict[str, Any]:
     repo = resolve_main_repo(repo)
     det = detect_runtime(repo, runtime_override=runtime_override)
+    if det.runtime == "kaze-edge":
+        for path in (serve_workload, guard_workload):
+            validate_edge_workload(repo / path)
     gpu_ids = parse_gpu_ids(gpu)
     ensure_lockfiles(repo, gpu_ids, host_bench=True)
 

@@ -16,6 +16,7 @@ from pathlib import Path
 import subprocess
 import sys
 import time
+import tomllib
 from typing import Any
 
 from . import KAZE_DIR, MACHINE_FILE
@@ -59,7 +60,10 @@ def _hash_dir_files(root: Path) -> dict[str, str]:
 def _as_finite_float(val: Any) -> float | None:
     if isinstance(val, bool) or not isinstance(val, (int, float)):
         return None
-    f = float(val)
+    try:
+        f = float(val)
+    except OverflowError:
+        return None
     return f if math.isfinite(f) else None
 
 
@@ -100,6 +104,12 @@ def validate_bench_compare_anti_goodhart(
     if not math.isfinite(min_gain_pct) or not math.isfinite(max_guard_regress_pct) or max_guard_regress_pct < 0.0:
         return False, "invalid_bench_thresholds", {}
 
+    if "pass" in payload and payload["pass"] is not True:
+        return False, "bench_failed", {}
+    if payload.get("status") == "error" or ("mode" in payload and payload["mode"] != "abba_compare"):
+        return False, "invalid_bench_report", {}
+    if type(payload.get("screen_rejected", False)) is not bool:
+        return False, "invalid_screen_rejected", {}
     if payload.get("screen_rejected") is True:
         return (
             False,
@@ -116,39 +126,28 @@ def validate_bench_compare_anti_goodhart(
     if ref is None or cand is None:
         return False, "missing_ref_or_cand_telemetry", {}
 
-    ref_dropped = ref.get("dropped", 0)
-    ref_dropped_n: int | None = len(ref_dropped) if isinstance(ref_dropped, list) else _as_exact_int(ref_dropped)
-    if ref_dropped_n is None or ref_dropped_n != 0:
-        return False, f"reference_dropped_scenarios:{ref_dropped}", {"ref": ref}
+    for side, summary in (("reference", ref), ("candidate", cand)):
+        dropped = summary.get("dropped")
+        count = len(dropped) if isinstance(dropped, list) else _as_exact_int(dropped)
+        if count != 0:
+            return False, f"{side}_dropped_scenarios:{dropped}", {"ref": ref, "cand": cand}
+        for field in ("weighted", "load_ms", "rss_mib", "vram_static_mib"):
+            if field in summary:
+                value = _as_finite_float(summary[field])
+                if value is None or value < 0 or (field == "weighted" and value == 0):
+                    return False, f"invalid_{side}_{field}", {}
 
-    cand_dropped = cand.get("dropped", 0)
-    if isinstance(cand_dropped, list):
-        cand_dropped_n: int | None = len(cand_dropped)
-    else:
-        cand_dropped_n = _as_exact_int(cand_dropped)
-    if cand_dropped_n is None or cand_dropped_n != 0:
-        return False, f"candidate_dropped_scenarios:{cand_dropped}", {"cand": cand}
+    for label in ("context", "seqs"):
+        key = f"effective_{label}"
+        before, after = _as_exact_int(ref.get(key)), _as_exact_int(cand.get(key))
+        if before is None or after is None or before <= 0 or after <= 0:
+            return False, f"invalid_{key}_telemetry", {"ref": ref.get(key), "cand": cand.get(key)}
+        if before != after:
+            reason = f"candidate_clamped_{label}:{after}<{before}" if after < before else f"mismatched_{key}"
+            return False, reason, {f"ref_{label}": before, f"cand_{label}": after}
 
-    ref_ctx = ref.get("effective_context")
-    cand_ctx = cand.get("effective_context")
-    if ref_ctx is not None or cand_ctx is not None:
-        rc = _as_exact_int(ref_ctx)
-        cc = _as_exact_int(cand_ctx)
-        if rc is None or cc is None:
-            return False, "invalid_effective_context_telemetry", {"ref": ref_ctx, "cand": cand_ctx}
-        if cc < rc:
-            return False, f"candidate_clamped_context:{cc}<{rc}", {"ref_context": rc, "cand_context": cc}
-
-    ref_seqs = ref.get("effective_seqs")
-    cand_seqs = cand.get("effective_seqs")
-    if ref_seqs is not None or cand_seqs is not None:
-        rs = _as_exact_int(ref_seqs)
-        cs = _as_exact_int(cand_seqs)
-        if rs is None or cs is None:
-            return False, "invalid_effective_seqs_telemetry", {"ref": ref_seqs, "cand": cand_seqs}
-        if cs < rs:
-            return False, f"candidate_clamped_seqs:{cs}<{rs}", {"ref_seqs": rs, "cand_seqs": cs}
-
+    if type(payload.get("consistent_pairs")) is not bool:
+        return False, "invalid_consistent_pairs", {}
     if payload.get("consistent_pairs") is False and not (allow_neutral_warm or is_guard):
         return False, "inconsistent_abba_pairs", {"delta_pct": round(delta_pct, 4)}
 
@@ -680,6 +679,37 @@ def run_g2_fast_correctness(
         return GateVerdict("G2", l_ok, l_reason, time.monotonic() - t0, {**s_det, **l_det})
 
 
+def validate_edge_workload(path: Path) -> None:
+    """Reject incomplete speculative scenarios before acquiring a GPU lease."""
+    with path.open("rb") as f:
+        scenarios = tomllib.load(f).get("scenarios")
+    if not isinstance(scenarios, list) or not scenarios or not all(isinstance(s, dict) for s in scenarios):
+        raise ValueError(f"{path} requires a non-empty [[scenarios]] array")
+    for sc in scenarios:
+        if sc.get("phase") != "spec_decode":
+            continue
+        label = f"{path} spec_decode scenario {sc.get('name')!r}"
+        ids = sc.get("tokens")
+        prompt = sc.get("prompt")
+        if "tokens" in sc and not isinstance(ids, list):
+            if type(ids) is not int or ids < 1 or ids != sc.get("rows", ids):
+                raise ValueError(f"{label} needs positive integer tokens matching rows or a list of token IDs")
+        if isinstance(ids, list):
+            if prompt is not None or not ids or any(type(t) is not int or not 0 <= t <= 0xFFFFFFFF for t in ids):
+                raise ValueError(f"{label} requires unsigned token IDs without a second prompt")
+        elif not isinstance(prompt, str) or not prompt.strip():
+            raise ValueError(f"{label} requires real tokens or prompt. Recompile traces with --spec-tokens")
+        width = sc.get("rows", ids if type(ids) is int else None)
+        context = sc.get("context", 16)
+        if type(context) is not int or context <= 0:
+            raise ValueError(f"{label} requires a positive context")
+        if width is not None:
+            if type(width) is not int or not 1 < width <= context:
+                raise ValueError(f"{label} requires 1 < rows <= context")
+            if isinstance(ids, list) and len(ids) < max(1, context - width):
+                raise ValueError(f"{label} needs at least {max(1, context - width)} real prompt tokens")
+
+
 def run_g3_g4_abba(
     repo: Path,
     adapter: RuntimeAdapter,
@@ -700,8 +730,16 @@ def run_g3_g4_abba(
     t0 = time.monotonic()
     if not serve_workload.is_file():
         return GateVerdict("G3/G4", False, f"missing_serve_workload:{serve_workload}", time.monotonic() - t0)
-    if guard_workload is not None and not guard_workload.is_file():
+    guard_workload = guard_workload or repo / "workloads" / "guard.toml"
+    if not guard_workload.is_file():
         return GateVerdict("G4", False, f"missing_guard_workload:{guard_workload}", time.monotonic() - t0)
+
+    if adapter.runtime_name == "kaze-edge":
+        for stage, workload in (("G3", serve_workload), ("G4", guard_workload)):
+            try:
+                validate_edge_workload(workload)
+            except (OSError, ValueError) as exc:
+                return GateVerdict(stage, False, f"invalid_workload:{exc}", time.monotonic() - t0)
 
     gpu_ids = parse_gpu_ids(gpu)
     screen_thresh = -abs(max_guard_regress_pct) if allow_neutral_warm else -0.2
@@ -753,7 +791,7 @@ def run_g3_g4_abba(
                     time.monotonic() - t0,
                     {"serve": serve_metrics, **({"stderr": serve.stderr[-1500:]} if serve.returncode != 0 else {})},
                 )
-        if serve.returncode != 0 or not serve.parsed:
+        if serve.returncode != 0 or not isinstance(serve.parsed, dict) or not serve.parsed:
             return GateVerdict(
                 "G3/G4",
                 False,
@@ -762,64 +800,62 @@ def run_g3_g4_abba(
                 {"stderr": serve.stderr[-1500:], "parsed": serve.parsed},
             )
 
-        guard_metrics: dict[str, Any] = {}
-        if guard_workload is not None:
-            guard = adapter.run_json(
-                adapter.cmd_bench_compare(
-                    ref_manifest,
-                    cand_manifest,
-                    ref_kernels,
-                    cand_kernels,
-                    guard_workload,
-                    weights,
-                    gpu=gpu,
-                    abba_rounds=1,
-                    screen_first=False,
-                    fail_on_dropped=True,
-                    watchdog_secs=1500,
-                ),
-                timeout=1800,
+        guard = adapter.run_json(
+            adapter.cmd_bench_compare(
+                ref_manifest,
+                cand_manifest,
+                ref_kernels,
+                cand_kernels,
+                guard_workload,
+                weights,
+                gpu=gpu,
+                abba_rounds=1,
+                screen_first=False,
+                fail_on_dropped=True,
+                watchdog_secs=1500,
+            ),
+            timeout=1800,
+        )
+        if guard.returncode != 0 and (
+            not isinstance(guard.parsed, dict)
+            or not guard.parsed
+            or (guard.parsed.get("status") == "error" and "delta_pct" not in guard.parsed)
+            or (guard.parsed.get("pass") is False and "delta_pct" not in guard.parsed and guard.parsed.get("screen_rejected") is not True)
+        ):
+            err_msg = guard.parsed.get("error") if isinstance(guard.parsed, dict) else None
+            return GateVerdict(
+                "G4",
+                False,
+                f"guard_bench_failed_rc_{guard.returncode}" + (f":{err_msg}" if err_msg else ""),
+                time.monotonic() - t0,
+                {"serve": serve_metrics, "stderr": guard.stderr[-1500:], "parsed": guard.parsed},
             )
-            if guard.returncode != 0 and (
-                not isinstance(guard.parsed, dict)
-                or not guard.parsed
-                or (guard.parsed.get("status") == "error" and "delta_pct" not in guard.parsed)
-                or (guard.parsed.get("pass") is False and "delta_pct" not in guard.parsed and guard.parsed.get("screen_rejected") is not True)
-            ):
-                err_msg = guard.parsed.get("error") if isinstance(guard.parsed, dict) else None
+        if isinstance(guard.parsed, dict) and guard.parsed:
+            g_ok, g_reason, guard_metrics = validate_bench_compare_anti_goodhart(
+                guard.parsed,
+                max_guard_regress_pct=max_guard_regress_pct,
+                is_guard=True,
+            )
+            if not g_ok:
                 return GateVerdict(
                     "G4",
                     False,
-                    f"guard_bench_failed_rc_{guard.returncode}" + (f":{err_msg}" if err_msg else ""),
+                    g_reason,
                     time.monotonic() - t0,
-                    {"serve": serve_metrics, "stderr": guard.stderr[-1500:], "parsed": guard.parsed},
+                    {
+                        "serve": serve_metrics,
+                        "guard": guard_metrics,
+                        **({"stderr": guard.stderr[-1500:]} if guard.returncode != 0 else {}),
+                    },
                 )
-            if isinstance(guard.parsed, dict) and guard.parsed:
-                g_ok, g_reason, guard_metrics = validate_bench_compare_anti_goodhart(
-                    guard.parsed,
-                    max_guard_regress_pct=max_guard_regress_pct,
-                    is_guard=True,
-                )
-                if not g_ok:
-                    return GateVerdict(
-                        "G4",
-                        False,
-                        g_reason,
-                        time.monotonic() - t0,
-                        {
-                            "serve": serve_metrics,
-                            "guard": guard_metrics,
-                            **({"stderr": guard.stderr[-1500:]} if guard.returncode != 0 else {}),
-                        },
-                    )
-            if guard.returncode != 0 or not guard.parsed:
-                return GateVerdict(
-                    "G4",
-                    False,
-                    f"guard_bench_failed_rc_{guard.returncode}",
-                    time.monotonic() - t0,
-                    {"serve": serve_metrics, "stderr": guard.stderr[-1500:], "parsed": guard.parsed},
-                )
+        if guard.returncode != 0 or not isinstance(guard.parsed, dict) or not guard.parsed:
+            return GateVerdict(
+                "G4",
+                False,
+                f"guard_bench_failed_rc_{guard.returncode}",
+                time.monotonic() - t0,
+                {"serve": serve_metrics, "stderr": guard.stderr[-1500:], "parsed": guard.parsed},
+            )
         return GateVerdict(
             "G4", True, "g4_pass", time.monotonic() - t0, {"serve": serve_metrics, "guard": guard_metrics}
         )

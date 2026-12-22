@@ -196,7 +196,7 @@ def build_parser() -> argparse.ArgumentParser:
     g4.add_argument("--ref-kernels", type=Path, required=True)
     g4.add_argument("--cand-kernels", type=Path, required=True)
     g4.add_argument("--serve", type=Path, default=None, help="Serve workload TOML (default: <repo>/workloads/serve.toml)")
-    g4.add_argument("--guard", type=Path, default=None)
+    g4.add_argument("--guard", type=Path, help="Required guard workload (default: workloads/guard.toml)")
     g4.add_argument("--weights", type=Path, action="append", required=True)
     g4.add_argument("--gpu", default="0")
     g4.add_argument("--abba-rounds", type=int, default=2)
@@ -523,7 +523,7 @@ def _dispatch(args: argparse.Namespace) -> int:
                 _req_repo_path(repo_root, args.ref_kernels),
                 _req_repo_path(repo_root, args.cand_kernels),
                 serve_path,
-                _resolve_repo_path(repo_root, args.guard),
+                _resolve_repo_path(repo_root, args.guard) if args.guard else repo_root / "workloads" / "guard.toml",
                 [_req_repo_path(repo_root, w) for w in args.weights],
                 gpu=args.gpu,
                 abba_rounds=args.abba_rounds,

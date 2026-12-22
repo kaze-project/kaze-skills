@@ -51,6 +51,7 @@ from kaze_kit.cli import _resolve_repo_path, main as cli_main  # noqa: E402
 from kaze_kit.doctor import run_doctor  # noqa: E402
 from kaze_kit.gate import (  # noqa: E402
     run_g0_static,
+    validate_edge_workload,
     run_g1_unit,
     run_g2_fast_correctness,
     run_g3_g4_abba,
@@ -689,6 +690,20 @@ class TestGatesAntiGoodhartV1Contract(_OfflineDeviceCase):
         self.assertTrue(ok, reason)
         self.assertEqual(tel["delta_pct"], 14.5)
         self.assertEqual(tel["cand_load_ms"], 4950.0)
+        for side in ("ref", "cand"):
+            for field in ("dropped", "effective_context", "effective_seqs"):
+                incomplete = dict(serve_gain[side])
+                del incomplete[field]
+                for guard in (True, False):
+                    ok, _, _ = validate_bench_compare_anti_goodhart({**serve_gain, side: incomplete}, is_guard=guard)
+                    self.assertFalse(ok, (side, field, guard))
+            for bad in ({"rss_mib": True}, {"load_ms": float("nan")}, {"weighted": 10**500},
+                        {"weighted": 0}, {"effective_seqs": 0}, {"effective_context": 16384}):
+                payload = {**serve_gain, side: {**serve_gain[side], **bad}}
+                self.assertFalse(validate_bench_compare_anti_goodhart(payload)[0], bad)
+        for bad in ({"consistent_pairs": 0}, {"screen_rejected": 0}, {"pass": False}, {"status": "error"},
+                    {"delta_pct": 10**500}):
+            self.assertFalse(validate_bench_compare_anti_goodhart({**serve_gain, **bad})[0], bad)
 
         bad_drop = {
             "delta_pct": 12.0,
@@ -766,6 +781,21 @@ class TestGatesAntiGoodhartV1Contract(_OfflineDeviceCase):
             with self.assertRaises(ValueError):
                 _resolve_target_key(repo, "kaze-edge", {}, [1,2])
 
+    def test_spec_workloads_require_real_replayable_prompts(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "workload.toml"
+            sc = '[[scenarios]]\nname="s"\nphase="spec_decode"\ncontext=8\nrows=4\n'
+            for invalid in (
+                "", "tokens = [1,2]", "tokens = [1,2,3,-1]", 'prompt = ""', "tokens = 4",
+                'tokens = 3\nprompt = "x"', 'tokens = true\nprompt = "x"', 'tokens = [1,2,3,4]\nprompt = "x"',
+            ):
+                path.write_text(sc + invalid, encoding="utf-8")
+                with self.assertRaises(ValueError):
+                    validate_edge_workload(path)
+            for valid in ("tokens = [1,2,3,4]", 'prompt = "representative text"'):
+                path.write_text(sc + valid, encoding="utf-8")
+                validate_edge_workload(path)
+
     def test_g0_g1_g2_g4_and_record_anchor(self) -> None:
         calls: list[str] = []
 
@@ -797,7 +827,10 @@ class TestGatesAntiGoodhartV1Contract(_OfflineDeviceCase):
                     return CommandResult(cmd, 0, "{}", "", {"pass": True, "logits": {"mean_kl": 1e-5, "median_kl": 1e-6}})
                 if cmd[1] == "record":
                     return CommandResult(cmd, 0, '{"pass":true}', "", {"pass": True})
-                return CommandResult(cmd, 0, "{}", "", {"delta_pct": 5.0, "ref": {"dropped": 0}, "cand": {"dropped": 0}})
+                side = {"dropped": 0, "effective_context": 16, "effective_seqs": 1}
+                return CommandResult(cmd, 0, "{}", "", {
+                    "delta_pct": 5.0, "consistent_pairs": True, "ref": side, "cand": side,
+                })
 
         with tempfile.TemporaryDirectory() as td:
             p = Path(td)
@@ -838,6 +871,13 @@ class TestGatesAntiGoodhartV1Contract(_OfflineDeviceCase):
             )
             self.assertFalse(v_missing_guard.passed)
             self.assertTrue(v_missing_guard.reason.startswith("missing_guard_workload"), v_missing_guard.reason)
+
+            implicit = run_g3_g4_abba(
+                p, adp, p / "r.json", p / "c.json", p / "rk", p / "ck",
+                p / "serve.toml", None, [p / "w"],
+            )
+            self.assertFalse(implicit.passed)
+            self.assertEqual(implicit.reason, f"missing_guard_workload:{p / 'workloads' / 'guard.toml'}")
 
             # G1 unit runner: test script without `def test_*` under pytest rc=5 fallback
             (p / "tests" / "unit").mkdir(parents=True)
@@ -1726,6 +1766,7 @@ class TestCampaignRealLandingWalAndSecurity(_OfflineDeviceCase):
 
             def _fake_g4(r, adapter, rm, cm, rk, ck, serve_wl, guard_wl, weights, **kw):
                 seen_serve.append(serve_wl)
+                self.assertEqual(guard_wl, sub_repo / "workloads" / "guard.toml")
                 return GateVerdict(tier="G3/G4", passed=True, reason="ok", duration_s=0.0)
 
             with patch("kaze_kit.cli.run_g3_g4_abba", side_effect=_fake_g4):

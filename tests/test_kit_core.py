@@ -1651,6 +1651,12 @@ class TestCampaignRealLandingWalAndSecurity(_OfflineDeviceCase):
             }
             state_path.write_text(json.dumps(st), encoding="utf-8")
 
+            with self.assertRaisesRegex(RuntimeError, "Cannot recover complete bundle"):
+                campaign_status(repo, reconcile=True)
+            self.assertIsNotNone(json.loads(state_path.read_text())["pending_land"])
+            self.assertTrue(cand_bundle.is_dir())
+            self.assertFalse((bundles_dir / "CURRENT_BUNDLE").exists())
+            (cand_bundle / "kernels").mkdir()
             rec1 = campaign_status(repo, reconcile=True)
             self.assertTrue(rec1["healed_pending_land"])
             st1 = rec1["state"]
@@ -1692,7 +1698,17 @@ class TestCampaignRealLandingWalAndSecurity(_OfflineDeviceCase):
                 "flags_str": "neutral-warm",
             }
             state_path.write_text(json.dumps(st_re), encoding="utf-8")
-            campaign_status(repo, reconcile=True)
+            # The staging directory was renamed before the pointer update.
+            (bundles_dir / "CURRENT_BUNDLE").write_text("old\n")
+            if os.name == "posix":
+                (bundles_dir / "current").unlink()
+                (bundles_dir / "current").symlink_to("old")
+            replay = campaign_status(repo, reconcile=True)
+            self.assertEqual(replay["state"]["landed_count"], 1)
+            self.assertEqual(replay["state"]["consecutive_neutral_warm"], 1)
+            self.assertEqual((bundles_dir / "CURRENT_BUNDLE").read_text().strip(), new_sha[:12])
+            if os.name == "posix":
+                self.assertEqual((bundles_dir / "current").resolve(), bundles_dir / new_sha[:12])
             events2 = [e for e in read_jsonl(run_dir / "events.jsonl") if e.get("event") == "land_pass" and e.get("id") == sub_id]
             self.assertEqual(len(events2), 1)
             hist2 = (run_dir / "HISTORY.md").read_text(encoding="utf-8")

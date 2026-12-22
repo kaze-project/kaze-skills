@@ -987,6 +987,31 @@ class TestFourModalRooflineAndCalibrate(unittest.TestCase):
         with self.assertRaises(ValueError):
             analyze_roofline({}, {}, {"kernel": True})
 
+    def test_no_bandwidth_means_unknown_cost(self) -> None:
+        for bw in (None, 0, -1, float("inf"), float("nan")):
+            machine = {"bandwidth": {"nvme_odirect_read_gbps": bw}}
+            report = analyze_roofline(machine, {"io": {"nvme_bytes": 100e6}}, {"io": 21})
+            self.assertEqual(report["stage_verdict"], "NEEDS_CALIBRATION")
+            self.assertIsNone(report["total_recoverable_e2e_pct"])
+            self.assertIsNone(report["ops"][0]["sol_pct"])
+            self.assertIn("n/a", render_roofline_markdown(report))
+        machine = {"nvme": {"seq_read_gbps": 5}}
+        for traffic in ({"nvme_write_bytes": 1}, {"nvme_bytes": 1, "nvme_access": "random_4k"},
+                        {"pcie_bytes": 1}, {"cpu_dram_bytes": 1}, {"vram_read_bytes": 1}):
+            self.assertEqual(analyze_roofline(machine, {"op": traffic}, {"op": 21})["uncalibrated_ops"], ["op"])
+        report = analyze_roofline(machine, {"io": {"nvme_bytes": 100e6}}, {"io": 21})
+        self.assertEqual(report["ops"][0]["floor_ms"], 20.0)
+
+    def test_gemm_shape_must_cover_measured_operator(self) -> None:
+        points = [{"m": 2, "n": 4, "k": 8, "tflops": 2}, {"m": 4, "n": 4, "k": 8, "tflops": 4}]
+        gpu = {"graph_node_overhead_us": 1, "gemm_sol_tflops": {"bf16": {"gemm": points}}}
+        spec = {"gemm_m": 3, "gemm_n": 4, "gemm_k": 8, "flops": 3e9}
+        rep = analyze_roofline({"gpu": gpu}, {"op": spec}, {"op": 1.1})
+        self.assertEqual(rep["ops"][0]["floor_ms"], 1.001)
+        for change in ({"gemm_n": 5}, {"gemm_k": 7}, {"gemm_m": 8}):
+            rep = analyze_roofline({"gpu": gpu}, {"op": {**spec, **change}}, {"op": 1.1})
+            self.assertEqual(rep["stage_verdict"], "NEEDS_CALIBRATION")
+
     def test_modal_ceilings_live_machine_toml_cpu_op_and_subms_decode(self) -> None:
         # 1) kaze-edge machine.toml `[bandwidth]` 8-key parsing
         with tempfile.TemporaryDirectory() as td:

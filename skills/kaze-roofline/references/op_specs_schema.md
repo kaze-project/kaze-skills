@@ -69,28 +69,20 @@ or a dict mapping `op_name -> spec`:
 
 ## 2. `--measured` Input Format
 
-Accepts a flat map `{"op_name": ms, ...}`, a step-wall wrapper (`ops`), or the direct JSON output
-of `kaze-kit profile nsys` (`top_kernels`):
+Use a flat map of operator names to milliseconds or the complete output of `kaze-kit profile nsys`.
+The `ops` map contains all measured kernel durations per step. `top_kernels` is a display ranking.
+Legacy rankings require a matching total duration. Regenerate a truncated export before scoring.
+The following valid export displays one of two measured kernels.
 
 ```json
 {
   "step_wall_ms": 12.40,
-  "ops": {
-    "moe_ffn": 7.80,
-    "sparse_attn": 3.10,
-    "rms_norm": 0.45
-  }
+  "gpu_kernel_ms": 10.90,
+  "kernel_count": 2,
+  "ops": {"projection": 7.80, "attention": 3.10},
+  "top_kernels": [{"kernel": "projection", "per_step_ms": 7.80}]
 }
 ```
 
-Or piped directly from `kaze-kit profile nsys`:
-
-```json
-{
-  "step_wall_ms": 12.40,
-  "top_kernels": [
-    {"kernel": "moe_ffn", "per_step_ms": 7.80},
-    {"kernel": "sparse_attn", "per_step_ms": 3.10}
-  ]
-}
-```
+Missing active bandwidth, launch overhead or a compatible compute ceiling produces
+`NEEDS_CALIBRATION`. Treat a null floor, efficiency or recoverable time as unknown.

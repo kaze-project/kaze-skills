@@ -33,6 +33,9 @@ kaze-kit lock --gpu 0 -- kaze-kit calibrate --gpu 0 --out .kaze/hw_profile.json
 kaze-kit lock --gpu 0 -- kaze-edge calibrate --out .kaze/machine.toml --json
 ```
 
+For NVMe measurements pass `--nvme-dir <scratch_dir>` to edge calibration.
+An active resource without a valid ceiling yields `NEEDS_CALIBRATION` and blocks convergence.
+
 Verify calibrated ceilings against [references/practical_ceilings.md](./references/practical_ceilings.md)
 (streaming read/write asymmetry, small-`M` `cuBLASLt` TC curve, random DRAM gather
 rate, PCIe/Host DRAM joint contention wall, CPU SIMD, and NVMe random-4K vs seq).
@@ -46,6 +49,10 @@ kaze-kit profile nsys --rep .kaze/roofline/profiles/step.nsys-rep --step-wall-ms
 # On kaze-edge, also pass `--machine .kaze/machine.toml`:
 kaze-kit roofline --hw-profile .kaze/hw_profile.json --op-specs .kaze/roofline/op_specs.json --measured .kaze/roofline/bench_ops.json --out-dir .kaze/roofline --markdown
 ```
+
+Use the full `ops` map in the profiler output. `--top-k` controls only the displayed ranking.
+For an exact interval union and range filtering, export SQLite and pass `--rep <capture.sqlite>`
+with the appropriate `--steps` and optional `--nvtx-range`.
 
 ### 4-Modal Closing Rules & Amdahl Priority Queue
 

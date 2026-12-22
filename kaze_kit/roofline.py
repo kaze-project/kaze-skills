@@ -55,10 +55,10 @@ class OpAssessment:
     modality: str
     engine: str
     actual_ms: float
-    floor_ms: float
-    sol_pct: float
+    floor_ms: float | None
+    sol_pct: float | None
     share_pct: float
-    recoverable_e2e_pct: float
+    recoverable_e2e_pct: float | None
     verdict: str
     action: str
 
@@ -166,7 +166,7 @@ def load_hardware_ceilings(
 
 
 def _safe_div_ms(bytes_count: float, gbps: float) -> float:
-    return (bytes_count / (gbps * 1e6)) if (bytes_count > 0 and gbps > 0) else 0.0
+    return (bytes_count / (gbps * 1e6)) if (bytes_count > 0 and gbps > 0 and math.isfinite(gbps)) else 0.0
 
 
 def _interp_vram_bw_gbps(machine: dict[str, Any], read_frac: float) -> float:
@@ -174,7 +174,7 @@ def _interp_vram_bw_gbps(machine: dict[str, Any], read_frac: float) -> float:
     rf = max(0.0, min(1.0, read_frac))
     rw_map = gpu.get("vram_bw_by_rw_gbps")
     if isinstance(rw_map, dict) and rw_map:
-        pts = sorted((float(k), float(v)) for k, v in rw_map.items() if float(v) > 0)
+        pts = sorted((float(k), float(v)) for k, v in rw_map.items() if float(v) > 0 and math.isfinite(float(v)))
         if pts:
             if rf <= pts[0][0]:
                 return pts[0][1]
@@ -184,37 +184,45 @@ def _interp_vram_bw_gbps(machine: dict[str, Any], read_frac: float) -> float:
                 if x0 <= rf <= x1 and x1 > x0:
                     t = (rf - x0) / (x1 - x0)
                     return y0 + t * (y1 - y0)
-    read_bw = float(gpu.get("vram_read_gbps", gpu.get("dram_read_gbps", 500.0)) or 0.0)
-    write_bw = float(gpu.get("vram_write_gbps", read_bw * 0.80) or 0.0)
+    read_bw = float(gpu.get("vram_read_gbps", gpu.get("dram_read_gbps", 0.0)) or 0.0)
+    write_bw = float(gpu.get("vram_write_gbps", 0.0) or 0.0)
+    if (rf > 0 and read_bw <= 0) or (rf < 1 and write_bw <= 0):
+        return 0.0
     return rf * read_bw + (1.0 - rf) * write_bw
 
 
 def _lookup_gemm_tflops(gpu: dict[str, Any], spec: dict[str, Any]) -> tuple[float | None, bool]:
-    """Return `(tflops, needs_calibration)` without silently falling back to a bogus 150 TFLOPS."""
-    if spec.get("calibrated_tflops"):
+    """Select the calibrated dtype and shape before interpolating M."""
+    if spec.get("calibrated_tflops") is not None:
         val = float(spec["calibrated_tflops"])
-        return (val if val > 0 else None), (val <= 0)
+        return (val, False) if math.isfinite(val) and val > 0 else (None, True)
     gemm_sol = gpu.get("gemm_sol_tflops", {})
     raw_dtype = str(spec.get("dtype", "bf16")).lower().strip()
     dtype = _GEMM_DTYPE_ALIASES.get(raw_dtype, raw_dtype)
     pts = gemm_sol.get(dtype, {}).get("gemm", []) if isinstance(gemm_sol, dict) else []
-    if pts:
-        ordered = sorted((float(p["m"]), float(p["tflops"])) for p in pts if "m" in p and "tflops" in p and float(p["tflops"]) > 0)
-        if ordered:
-            m_val = spec.get("gemm_m", spec.get("mma_m"))
-            if m_val is None:
-                return max(t for _, t in ordered), False
-            m = float(m_val)
-            if m <= ordered[0][0]:
-                return ordered[0][1], False
-            if m >= ordered[-1][0]:
-                return ordered[-1][1], False
-            for (m0, t0), (m1, t1) in zip(ordered, ordered[1:]):
-                if m0 <= m <= m1 and m1 > m0:
-                    return t0 + ((m - m0) / (m1 - m0)) * (t1 - t0), False
-    if dtype == "bf16" and gpu.get("bf16_tflops"):
-        val = float(gpu["bf16_tflops"])
-        if val > 0:
+    requested = {d: spec.get(f"gemm_{d}", spec.get(f"mma_{d}")) for d in ("n", "k")}
+    pts = [p for p in pts if all(value is None or p.get(d) == value for d, value in requested.items())]
+    shapes = {(p.get("n"), p.get("k")) for p in pts}
+    if len(shapes) > 1:
+        return None, True
+    ordered = sorted(
+        (float(p["m"]), float(p["tflops"])) for p in pts
+        if "m" in p and "tflops" in p and 0 < float(p["tflops"]) < math.inf
+    )
+    m_val = spec.get("gemm_m", spec.get("mma_m"))
+    if ordered:
+        if m_val is None:
+            return max(t for _, t in ordered), False
+        m = float(m_val)
+        for size, value in ordered:
+            if m == size:
+                return value, False
+        for (m0, t0), (m1, t1) in zip(ordered, ordered[1:]):
+            if m0 < m < m1:
+                return t0 + ((m - m0) / (m1 - m0)) * (t1 - t0), False
+    if dtype == "bf16" and m_val is None and all(v is None for v in requested.values()):
+        val = float(gpu.get("bf16_tflops") or 0.0)
+        if 0 < val < math.inf:
             return val, False
     # No calibrated GEMM ceiling for this dtype/shape: fail closed with NEEDS_CALIBRATION.
     return None, True
@@ -245,12 +253,12 @@ def _compute_op_floor_ms(spec: dict[str, Any], machine: dict[str, Any]) -> tuple
     nvme = machine.get("nvme", {})
 
     in_graph = spec.get("graph", True) is not False
-    if in_graph:
-        default_launch_us = float(gpu.get("graph_node_overhead_us", gpu.get("launch_overhead_us", 5.0)))
-    else:
-        default_launch_us = float(gpu.get("launch_overhead_us", gpu.get("graph_node_overhead_us", 5.0)))
+    overhead = gpu.get("graph_node_overhead_us" if in_graph else "launch_overhead_us")
+    per_launch = spec.get("launch_overhead_ms")
+    if per_launch is None and overhead is not None:
+        per_launch = float(overhead) / 1000.0
     num_launches = max(1, int(spec.get("num_launches", 1) or 1))
-    launch_ms = float(spec.get("launch_overhead_ms", default_launch_us / 1000.0)) * num_launches
+    launch_ms = float(per_launch or 0.0) * num_launches
 
     bytes_r, bytes_w = _spec_vram_bytes(spec)
     tot_vram = bytes_r + bytes_w
@@ -263,11 +271,9 @@ def _compute_op_floor_ms(spec: dict[str, Any], machine: dict[str, Any]) -> tuple
     is_uma = bool(gpu.get("integrated", False))
     is_uma_fold = bool(spec.get("uma_fold", False))
 
-    if spec.get("is_fusable_glue") or str(spec.get("modality", "")) == "fuse_only":
-        bw = _interp_vram_bw_gbps(machine, bytes_r / tot_vram if tot_vram > 0 else 1.0)
-        return _safe_div_ms(tot_vram, bw) + launch_ms, "fuse_only", "gpu_vram", False
-
-    modality = str(spec.get("modality", "streaming"))
+    if any(not math.isfinite(v) or v < 0 for v in (bytes_r, bytes_w, pcie_bytes, cpu_bytes, nvme_bytes, nvme_write_bytes, flops)):
+        raise ValueError("Operator traffic and FLOPs must be finite and nonnegative")
+    modality = "fuse_only" if spec.get("is_fusable_glue") else str(spec.get("modality", "streaming"))
     is_pure_non_gpu = (
         declared_engine in ("cpu", "cpu_dram", "pcie", "nvme")
         or (
@@ -280,16 +286,25 @@ def _compute_op_floor_ms(spec: dict[str, Any], machine: dict[str, Any]) -> tuple
     candidates: list[tuple[float, str]] = []
     needs_cal = False
 
+    def transfer_ms(count: float, bandwidth: float) -> float:
+        nonlocal needs_cal
+        if count > 0 and not (0 < bandwidth < math.inf):
+            needs_cal = True
+        return _safe_div_ms(count, bandwidth)
+
     # 1. GPU VRAM & GPU Compute candidates ONLY when op actually runs on GPU
     if not is_pure_non_gpu:
+        if per_launch is None or not math.isfinite(launch_ms) or launch_ms < 0:
+            needs_cal = True
+            launch_ms = 0.0
         if tot_vram > 0:
-            if spec.get("l2_resident") and gpu.get("l2_read_gbps"):
-                vram_bw = float(gpu["l2_read_gbps"])
+            if spec.get("l2_resident"):
+                vram_bw = float(gpu.get("l2_read_gbps") or 0.0)
             elif modality == "constrained" and spec.get("access_pattern") == "random_gather":
-                vram_bw = float(gpu.get("random_gather_gbps", _interp_vram_bw_gbps(machine, 1.0) * 0.10))
+                vram_bw = float(gpu.get("random_gather_gbps") or 0.0)
             else:
                 vram_bw = _interp_vram_bw_gbps(machine, bytes_r / tot_vram)
-            t_vram = _safe_div_ms(tot_vram, vram_bw)
+            t_vram = transfer_ms(tot_vram, vram_bw)
         else:
             t_vram = 0.0
 
@@ -329,52 +344,52 @@ def _compute_op_floor_ms(spec: dict[str, Any], machine: dict[str, Any]) -> tuple
             gpu.get("vram_read_gbps")
             or host.get("dram_gpu_local_gbps")
             or host.get("dram_gbps")
-            or 200.0
+            or 0.0
         )
         uma_copy_bytes = 0.0 if is_uma_fold else (2.0 * pcie_bytes)
         if uma_copy_bytes > 0.0:
-            candidates.append((_safe_div_ms(uma_copy_bytes, uma_bw), "uma_copy"))
+            candidates.append((transfer_ms(uma_copy_bytes, uma_bw), "uma_copy"))
         if cpu_bytes > 0.0:
             cpu_bw = float(host.get("dram_gpu_local_gbps", host.get("dram_gbps", uma_bw)) or uma_bw)
-            candidates.append((_safe_div_ms(cpu_bytes, cpu_bw), "cpu_dram"))
+            candidates.append((transfer_ms(cpu_bytes, cpu_bw), "cpu_dram"))
         gpu_uma_bytes = tot_vram if (not is_pure_non_gpu and not spec.get("l2_resident")) else 0.0
         active_uma_streams = sum(1 for b in (gpu_uma_bytes, cpu_bytes, uma_copy_bytes) if b > 0.0)
         if active_uma_streams >= 2:
-            candidates.append((_safe_div_ms(gpu_uma_bytes + cpu_bytes + uma_copy_bytes, uma_bw), "uma_joint"))
+            candidates.append((transfer_ms(gpu_uma_bytes + cpu_bytes + uma_copy_bytes, uma_bw), "uma_joint"))
     else:
         # Discrete GPU: solo bandwidth when alone; overlap + GPU-local DRAM ceiling when concurrent!
         numa_mode = str(spec.get("numa", "")).lower().strip()
         if numa_mode == "numa_tp":
-            dram_ceiling_bw = float(host.get("dram_gbps", host.get("dram_gpu_local_gbps", 80.0)) or 0.0)
+            dram_ceiling_bw = float(host.get("dram_gbps", host.get("dram_gpu_local_gbps", 0.0)) or 0.0)
         else:
-            dram_ceiling_bw = float(host.get("dram_gpu_local_gbps", host.get("dram_gbps", 80.0)) or 0.0)
+            dram_ceiling_bw = float(host.get("dram_gpu_local_gbps", host.get("dram_gbps", 0.0)) or 0.0)
 
         joint_dram = (pcie_bytes > 0.0) and (cpu_bytes > 0.0)
         if pcie_bytes > 0:
             if joint_dram:
-                pcie_bw = float(pcie.get("h2d_overlap_gbps", pcie.get("h2d_solo_gbps", 25.0)) or 0.0)
+                pcie_bw = float(pcie.get("h2d_overlap_gbps") or 0.0)
             else:
-                pcie_bw = float(pcie.get("h2d_solo_gbps", pcie.get("h2d_overlap_gbps", 25.0)) or 0.0)
-            candidates.append((_safe_div_ms(pcie_bytes, pcie_bw), "pcie"))
+                pcie_bw = float(pcie.get("h2d_solo_gbps") or 0.0)
+            candidates.append((transfer_ms(pcie_bytes, pcie_bw), "pcie"))
 
         if cpu_bytes > 0:
             if joint_dram:
-                cpu_bw = float(host.get("cpu_overlap_gbps", dram_ceiling_bw) or 0.0)
+                cpu_bw = float(host.get("cpu_overlap_gbps") or 0.0)
             else:
-                cpu_bw = float(dram_ceiling_bw or host.get("cpu_overlap_gbps", 80.0) or 0.0)
-            candidates.append((_safe_div_ms(cpu_bytes, cpu_bw), "cpu_dram"))
+                cpu_bw = dram_ceiling_bw
+            candidates.append((transfer_ms(cpu_bytes, cpu_bw), "cpu_dram"))
 
         if joint_dram:
-            candidates.append((_safe_div_ms(pcie_bytes + cpu_bytes, dram_ceiling_bw), "dram_joint"))
+            candidates.append((transfer_ms(pcie_bytes + cpu_bytes, dram_ceiling_bw), "dram_joint"))
 
     # 3. NVMe (read + optional write; apply `random_4k` constrained regime strictly when active & wins!)
     if nvme_bytes > 0 or nvme_write_bytes > 0:
         if spec.get("nvme_access") == "random_4k":
-            nvme_r_bw = float(nvme.get("random_4k_gbps", 0.6) or 0.0)
+            nvme_r_bw = float(nvme.get("random_4k_gbps") or 0.0)
         else:
-            nvme_r_bw = float(nvme.get("seq_read_gbps", 5.0) or 0.0)
-        nvme_w_bw = float(nvme.get("seq_write_gbps", nvme_r_bw or 3.0) or 0.0)
-        t_nvme = _safe_div_ms(nvme_bytes, nvme_r_bw) + _safe_div_ms(nvme_write_bytes, nvme_w_bw)
+            nvme_r_bw = float(nvme.get("seq_read_gbps") or 0.0)
+        nvme_w_bw = float(nvme.get("seq_write_gbps") or 0.0)
+        t_nvme = transfer_ms(nvme_bytes, nvme_r_bw) + transfer_ms(nvme_write_bytes, nvme_w_bw)
         candidates.append((t_nvme, "nvme"))
 
     if not candidates:
@@ -502,12 +517,16 @@ def analyze_roofline(
                     modality=modality,
                     engine=engine,
                     actual_ms=round(actual_ms, 4),
-                    floor_ms=0.0,
-                    sol_pct=0.0,
+                    floor_ms=None,
+                    sol_pct=None,
                     share_pct=round(share_pct, 2),
-                    recoverable_e2e_pct=round(share_pct, 2),
+                    recoverable_e2e_pct=None,
                     verdict="NEEDS_CALIBRATION",
-                    action="Run `kaze-kit calibrate` (or set `calibrated_tflops`) for this dtype/shape.",
+                    action=(
+                        "Measure the active NVMe access pattern with the target scratch directory."
+                        if spec.get("nvme_bytes") or spec.get("nvme_write_bytes")
+                        else "Measure the missing bandwidth, launch or compute ceiling for the active hardware."
+                    ),
                 )
             )
             continue
@@ -572,12 +591,12 @@ def analyze_roofline(
         dram_local_bw = float(host_meta.get("dram_gpu_local_gbps", host_meta.get("dram_gbps", 0.0)) or 0.0)
         step_dram_joint_floor_ms = _safe_div_ms(step_pcie_bytes + step_cpu_bytes, dram_local_bw)
 
-    assessments.sort(key=lambda a: (a.recoverable_e2e_pct, a.share_pct), reverse=True)
+    assessments.sort(key=lambda a: (a.recoverable_e2e_pct is None, a.recoverable_e2e_pct or 0.0, a.share_pct), reverse=True)
     open_ops = [a for a in assessments if a.verdict.startswith("OPEN:")]
     # Include ALL non-CLOSED, non-FUSE-ONLY ops (incl. SKIP-AMDAHL) in convergence residual so
     # fast sub-ms decode steps composed of many small slow ops never falsely converge!
     non_closed_rec = sum(
-        a.recoverable_e2e_pct for a in assessments if a.verdict not in ("CLOSED", "FUSE-ONLY")
+        a.recoverable_e2e_pct for a in assessments if a.recoverable_e2e_pct is not None and a.verdict not in ("CLOSED", "FUSE-ONLY")
     )
     total_recoverable_pct = round(min(100.0, non_closed_rec), 2)
     fusable_glue_share_pct = round(sum(a.share_pct for a in assessments if a.verdict == "FUSE-ONLY"), 2)
@@ -617,7 +636,7 @@ def analyze_roofline(
         "step_dram_joint_floor_ms": round(step_dram_joint_floor_ms, 4),
         "sync_bubble_ms": round(sync_bubble_ms, 4),
         "sync_bubble_pct": round(sync_bubble_pct, 2),
-        "total_recoverable_e2e_pct": total_recoverable_pct,
+        "total_recoverable_e2e_pct": None if uncalibrated_ops or missing_specs else total_recoverable_pct,
         "fusable_glue_share_pct": fusable_glue_share_pct,
         "missing_specs": sorted(missing_specs),
         "uncalibrated_ops": sorted(uncalibrated_ops),
@@ -626,12 +645,15 @@ def analyze_roofline(
 
 
 def render_roofline_markdown(report: dict[str, Any]) -> str:
+    def pct(value: float | None) -> str:
+        return "n/a" if value is None else f"{value:.2f}%"
+
     lines = [
         "# Kaze Unified Roofline Analysis",
         "",
         f"- **Stage Verdict**: `{report['stage_verdict']}`",
         f"- **Step Wall Time**: `{report['step_wall_ms']:.4f} ms` (sync bubble `{report['sync_bubble_ms']:.4f} ms` / `{report['sync_bubble_pct']:.2f}%`)",
-        f"- **Total Recoverable E2E Gain**: **`{report['total_recoverable_e2e_pct']:.2f}%`** (converge threshold `< {STAGE_CONVERGE_RECOVERABLE_PCT:.1f}%`)",
+        f"- **Total Recoverable E2E Gain**: **`{pct(report['total_recoverable_e2e_pct'])}`** (converge threshold `< {STAGE_CONVERGE_RECOVERABLE_PCT:.1f}%`)",
         f"- **Solo-First Required**: `{report['solo_first_required']}`",
     ]
     if report.get("step_uma_joint_floor_ms", 0.0) > 0:
@@ -644,15 +666,16 @@ def render_roofline_markdown(report: dict[str, Any]) -> str:
         "| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | --- |",
     ]
     for op in report["ops"]:
+        floor = "n/a" if op["floor_ms"] is None else f"{op['floor_ms']:.4f}"
         lines.append(
             f"| `{op['name']}` | `{op['modality']}` | `{op['engine']}` | "
-            f"{op['actual_ms']:.4f} | {op['floor_ms']:.4f} | {op['sol_pct']:.1f}% | "
-            f"{op['share_pct']:.1f}% | **{op['recoverable_e2e_pct']:.2f}%** | `{op['verdict']}` |"
+            f"{op['actual_ms']:.4f} | {floor} | {pct(op['sol_pct'])} | "
+            f"{op['share_pct']:.1f}% | **{pct(op['recoverable_e2e_pct'])}** | `{op['verdict']}` |"
         )
     if report["missing_specs"]:
         lines += ["", f"> **NEEDS-SPEC**: Missing op_specs entries: {', '.join(report['missing_specs'])}"]
     if report.get("uncalibrated_ops"):
-        lines += ["", f"> **NEEDS-CALIBRATION**: Missing GEMM ceiling for ops: {', '.join(report['uncalibrated_ops'])}"]
+        lines += ["", f"> **NEEDS-CALIBRATION**: Missing hardware ceilings for ops: {', '.join(report['uncalibrated_ops'])}"]
     return "\n".join(lines) + "\n"
 
 

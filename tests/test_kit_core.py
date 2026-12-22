@@ -1481,10 +1481,14 @@ class TestProfileAndTrace(unittest.TestCase):
 
 
 class TestCampaignRealLandingWalAndSecurity(_OfflineDeviceCase):
-    def _init_git_repo(self, root: Path) -> None:
-        subprocess.run(["git", "init", "-q"], cwd=str(root), check=True)
+    @staticmethod
+    def _configure_git_identity(root: Path) -> None:
         subprocess.run(["git", "config", "user.email", "test@kaze.local"], cwd=str(root), check=True)
         subprocess.run(["git", "config", "user.name", "Kaze Test"], cwd=str(root), check=True)
+
+    def _init_git_repo(self, root: Path) -> None:
+        subprocess.run(["git", "init", "-q"], cwd=str(root), check=True)
+        self._configure_git_identity(root)
         (root / "model.toml").write_text('[model]\nname = "demo"\nruntime = "kaze-core"\n[targets]\ndefault_arch = "fixture"\n', encoding="utf-8")
         (root / "workloads").mkdir()
         (root / "workloads" / "serve.toml").write_text("samples = 16\n", encoding="utf-8")
@@ -1583,6 +1587,10 @@ class TestCampaignRealLandingWalAndSecurity(_OfflineDeviceCase):
             l2 = prepare_lane(repo, "lane-b", engine="gpu", owned_files=["kernels/b.cu"])
             with self.assertRaises(RuntimeError):
                 prepare_lane(repo, "lane-c", engine="gpu", owned_files=["kernels/c.cu"])
+
+            # Shared clones have their own Git config, even when they share objects.
+            for lane in (l1, l2):
+                self._configure_git_identity(Path(lane["lane_repo"]))
 
             # 1) Protected-path edit (`workloads/serve.toml`) MUST be rejected
             lane_b_repo = Path(l2["lane_repo"])

@@ -7,6 +7,7 @@ fail-closed GPU/CPU static audits.
 
 from __future__ import annotations
 
+from bisect import bisect_right
 import csv
 import io
 import json
@@ -640,8 +641,17 @@ def _merge_interval_union_ns(intervals: list[tuple[int, int]]) -> int:
     return sum(max(0, e - s) for s, e in _merge_intervals(intervals))
 
 
-def _overlaps_any(s: int, e: int, windows: list[tuple[int, int]]) -> bool:
-    return any(s < we and e > ws for ws, we in windows)
+def _kernel_summary(totals_ns: dict[str, float], steps: int, top_k: int) -> dict[str, Any]:
+    """All measured symbols feed Roofline. Limit only the human-facing ranking."""
+    ops = {name: ns / 1e6 / steps for name, ns in sorted(totals_ns.items(), key=lambda kv: (-kv[1], kv[0]))}
+    return {
+        "ops": ops,
+        "kernel_count": len(ops),
+        "top_kernels": [
+            {"kernel": name, "per_step_ms": round(ms, 4)}
+            for name, ms in list(ops.items())[:max(0, top_k)]
+        ],
+    }
 
 
 def _query_sqlite_nvtx_windows(
@@ -650,8 +660,10 @@ def _query_sqlite_nvtx_windows(
     nvtx_range: str | None,
 ) -> list[tuple[int, int]] | None:
     """Return merged `[start, end]` NVTX windows when `nvtx_range` is requested & `NVTX_EVENTS` exists, else None."""
-    if not nvtx_range or "NVTX_EVENTS" not in tables:
+    if not nvtx_range:
         return None
+    if "NVTX_EVENTS" not in tables:
+        raise ValueError("Cannot filter --nvtx-range without NVTX_EVENTS")
     cols = {r[1] for r in con.execute("PRAGMA table_info(NVTX_EVENTS)").fetchall()}
     has_text = "text" in cols
     has_text_id = "textId" in cols and "StringIds" in tables
@@ -675,47 +687,70 @@ def _query_sqlite_nvtx_windows(
             (nvtx_range,),
         ).fetchall()
     else:
-        return None
+        raise ValueError("Cannot resolve NVTX event names")
     return _merge_intervals([(int(s), int(e)) for s, e in rows if int(e) > int(s)])
 
 
-def _query_sqlite_union_active_ns(
-    sqlite_path: Path,
-    nvtx_range: str | None = None,
-) -> tuple[int, int, int] | None:
-    """Compute exact mathematical interval union across KERNEL/MEMCPY/MEMSET in an NSYS `.sqlite` DB."""
+def _query_sqlite_activity(
+    sqlite_path: Path, nvtx_range: str | None,
+) -> tuple[dict[str, int], int, int] | None:
+    """Use identical clipped intervals for per-symbol time, activity totals and union."""
     if not sqlite_path.is_file():
         return None
     con = sqlite3.connect(str(sqlite_path))
     try:
-        tables = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
-        nvtx_windows = _query_sqlite_nvtx_windows(con, tables, nvtx_range)
-        if nvtx_windows is not None and not nvtx_windows:
-            return 0, 0, 0
+        tables = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        windows = _query_sqlite_nvtx_windows(con, tables, nvtx_range)
+        ends = [e for _, e in windows or []]
         intervals: list[tuple[int, int]] = []
-        kern_ns = 0
+        totals: dict[str, int] = {}
         mem_ns = 0
-        for tbl, is_kern in (
+        for table, is_kernel in (
             ("CUPTI_ACTIVITY_KIND_KERNEL", True),
             ("CUPTI_ACTIVITY_KIND_MEMCPY", False),
             ("CUPTI_ACTIVITY_KIND_MEMSET", False),
         ):
-            if tbl not in tables:
+            if table not in tables:
                 continue
-            for s, e in con.execute(f"SELECT start, end FROM {tbl} WHERE end > start").fetchall():
-                si, ei = int(s), int(e)
-                if nvtx_windows is not None and not _overlaps_any(si, ei, nvtx_windows):
-                    continue
-                intervals.append((si, ei))
-                if is_kern:
-                    kern_ns += ei - si
+            sql = f"SELECT NULL, start, end FROM {table} WHERE end > start"
+            if is_kernel and "StringIds" in tables:
+                cols = {r[1] for r in con.execute(f"PRAGMA table_info({table})")}
+                name_col = next((c for c in ("shortName", "demangledName") if c in cols), None)
+                if name_col:
+                    sql = (
+                        f"SELECT s.value, k.start, k.end FROM {table} k "
+                        f"LEFT JOIN StringIds s ON k.{name_col} = s.id WHERE k.end > k.start"
+                    )
+            for name, start, end in con.execute(sql):
+                start, end = int(start), int(end)
+                if windows is None:
+                    intervals.append((start, end))
+                    duration = end - start
                 else:
-                    mem_ns += ei - si
-        if not intervals:
-            return (0, 0, 0) if nvtx_windows is not None else None
-        return kern_ns, mem_ns, _merge_interval_union_ns(intervals)
+                    duration = 0
+                    i = bisect_right(ends, start)
+                    while i < len(windows) and windows[i][0] < end:
+                        left, right = max(start, windows[i][0]), min(end, windows[i][1])
+                        intervals.append((left, right))
+                        duration += right - left
+                        i += 1
+                if duration and is_kernel:
+                    key = str(name or "<unknown>")
+                    totals[key] = totals.get(key, 0) + duration
+                elif not is_kernel:
+                    mem_ns += duration
+        if not intervals and windows is None:
+            return None
+        return totals, mem_ns, _merge_interval_union_ns(intervals)
     finally:
         con.close()
+
+
+def _query_sqlite_union_active_ns(
+    sqlite_path: Path, nvtx_range: str | None = None,
+) -> tuple[int, int, int] | None:
+    activity = _query_sqlite_activity(sqlite_path, nvtx_range)
+    return (sum(activity[0].values()), activity[1], activity[2]) if activity is not None else None
 
 
 def _csv_rows_from_nsys_blob(blob: str) -> list[dict[str, str]]:
@@ -742,14 +777,15 @@ def parse_nsys_csv_summary(
 ) -> dict[str, Any]:
     """Parse `nsys stats --format csv` (`cuda_gpu_kern_sum`, `cuda_gpu_mem_time_sum`, `cuda_api_sum`)."""
     n_steps = max(1, int(steps))
-    kern_rows: list[tuple[str, float]] = []
+    totals: dict[str, float] = {}
     gpu_kernel_ns = 0.0
     for row in _csv_rows_from_nsys_blob(kern_csv):
         ns = _parse_nsys_ns(row)
         name = (row.get("Name") or row.get("Kernel Name") or "").strip()
         if ns > 0:
             gpu_kernel_ns += ns
-            kern_rows.append((name, ns / 1e6 / n_steps))
+            name = name or "<unknown>"
+            totals[name] = totals.get(name, 0.0) + ns
 
     memcpy_ns = 0.0
     for row in _csv_rows_from_nsys_blob(mem_csv):
@@ -774,60 +810,15 @@ def parse_nsys_csv_summary(
             "gpu_union_active_ms": active_ms,
         }
     )
-    kern_rows.sort(key=lambda x: x[1], reverse=True)
+    base.update(_kernel_summary(totals, n_steps, top_k))
     base["steps"] = n_steps
     base["exact_interval_union"] = exact_union_ms is not None
     if exact_union_ms is None and step_wall_ms > 0 and approx_sum_ms > step_wall_ms * 1.01:
         base["overlap_warning"] = (
             "CSV sum (kernel+memcpy) exceeds step_wall_ms due to concurrent streams; pass `.sqlite` for exact interval union."
         )
-    base["top_kernels"] = [{"kernel": k, "per_step_ms": round(ms, 4)} for k, ms in kern_rows[:top_k]]
     base["sync_api"] = sorted(sync_api_calls, key=lambda x: x["per_step_ms"], reverse=True)[:top_k]
     return base
-
-
-def _query_sqlite_top_kernels_ns(
-    sqlite_path: Path,
-    top_k: int = 10,
-    nvtx_range: str | None = None,
-) -> list[tuple[str, int]]:
-    """Aggregate per-kernel total duration (ns) directly from an NSYS `.sqlite` DB."""
-    if not sqlite_path.is_file():
-        return []
-    con = sqlite3.connect(str(sqlite_path))
-    try:
-        tables = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
-        if "CUPTI_ACTIVITY_KIND_KERNEL" not in tables:
-            return []
-        nvtx_windows = _query_sqlite_nvtx_windows(con, tables, nvtx_range)
-        if nvtx_windows is not None and not nvtx_windows:
-            return []
-        cols = {r[1] for r in con.execute("PRAGMA table_info(CUPTI_ACTIVITY_KIND_KERNEL)").fetchall()}
-        name_col = "shortName" if "shortName" in cols else ("demangledName" if "demangledName" in cols else None)
-        if name_col and "StringIds" in tables:
-            if nvtx_windows is None:
-                rows = con.execute(
-                    f"SELECT s.value, SUM(k.end - k.start) AS dur FROM CUPTI_ACTIVITY_KIND_KERNEL k "
-                    f"LEFT JOIN StringIds s ON k.{name_col} = s.id WHERE k.end > k.start "
-                    f"GROUP BY s.value ORDER BY dur DESC LIMIT ?",
-                    (max(1, int(top_k)),),
-                ).fetchall()
-                return [(str(name or "<unknown>"), int(dur or 0)) for name, dur in rows if dur and dur > 0]
-            totals: dict[str, int] = {}
-            rows = con.execute(
-                f"SELECT s.value, k.start, k.end FROM CUPTI_ACTIVITY_KIND_KERNEL k "
-                f"LEFT JOIN StringIds s ON k.{name_col} = s.id WHERE k.end > k.start"
-            ).fetchall()
-            for name, s, e in rows:
-                si, ei = int(s), int(e)
-                if _overlaps_any(si, ei, nvtx_windows):
-                    klabel = str(name or "<unknown>")
-                    totals[klabel] = totals.get(klabel, 0) + (ei - si)
-            ranked = sorted(totals.items(), key=lambda kv: kv[1], reverse=True)
-            return ranked[: max(1, int(top_k))]
-        return []
-    finally:
-        con.close()
 
 
 def summarize_nsys_rep_file(
@@ -841,28 +832,29 @@ def summarize_nsys_rep_file(
     exact_union_ms: float | None = None
     n_steps = max(1, int(steps))
     if rep_path.suffix.lower() == ".sqlite":
-        u = _query_sqlite_union_active_ns(rep_path, nvtx_range=nvtx_range)
+        u = _query_sqlite_activity(rep_path, nvtx_range)
         if u is not None:
             exact_union_ms = u[2] / 1e6 / n_steps
-            top_k_rows = _query_sqlite_top_kernels_ns(rep_path, top_k=top_k, nvtx_range=nvtx_range)
             out: dict[str, Any] = {
                 **summarize_nsys_stats(
                     {
                         "step_wall_ms": step_wall_ms,
-                        "gpu_kernel_ms": u[0] / 1e6 / n_steps,
+                        "gpu_kernel_ms": sum(u[0].values()) / 1e6 / n_steps,
                         "memcpy_ms": u[1] / 1e6 / n_steps,
                         "gpu_union_active_ms": exact_union_ms,
                     }
                 ),
                 "steps": n_steps,
                 "exact_interval_union": True,
-                "top_kernels": [{"kernel": k, "per_step_ms": round(ns / 1e6 / n_steps, 4)} for k, ns in top_k_rows],
+                **_kernel_summary(u[0], n_steps, top_k),
                 "sync_api": [],
             }
             if nvtx_range is not None:
                 out["nvtx_range"] = nvtx_range
             return out
 
+    if nvtx_range:
+        raise ValueError("--nvtx-range requires a SQLite capture with named NVTX events")
     reports = ("cuda_gpu_kern_sum", "cuda_gpu_mem_time_sum", "cuda_api_sum")
     blobs: dict[str, str] = {}
     errors: list[str] = []

@@ -47,7 +47,7 @@ from kaze_kit.campaign import (  # noqa: E402
     sync_lane,
     write_handoff,
 )
-from kaze_kit.cli import _resolve_repo_path, main as cli_main  # noqa: E402
+from kaze_kit.cli import _extract_measured_ops, _resolve_repo_path, main as cli_main  # noqa: E402
 from kaze_kit.doctor import run_doctor  # noqa: E402
 from kaze_kit.gate import (  # noqa: E402
     run_g0_static,
@@ -941,6 +941,52 @@ class TestGatesAntiGoodhartV1Contract(_OfflineDeviceCase):
 
 
 class TestFourModalRooflineAndCalibrate(unittest.TestCase):
+    def test_scoring_does_not_truncate_to_top_k(self) -> None:
+        rows = ["Name,Total Time (ns)"]
+        specs = {}
+        for i in range(20):
+            name = f"kernel_{i}"
+            rows.append(f"{name},{1000000 if i < 10 else 900000}")
+            specs[name] = {"vram_read_bytes": 99.5e6 if i < 10 else 1e6}
+        hardware = {"gpu": {"vram_read_gbps": 100, "graph_node_overhead_us": 5}}
+        reports = []
+        for top in (0, 10, 20):
+            summary = parse_nsys_csv_summary("\n".join(rows), step_wall_ms=19, top_k=top)
+            self.assertEqual(len(summary["top_kernels"]), top)
+            measured, wall, union = _extract_measured_ops(summary)
+            self.assertEqual(len(measured), 20)
+            reports.append(analyze_roofline(hardware, specs, measured, wall, union))
+        self.assertEqual(reports[0], reports[1])
+        self.assertEqual(reports[1], reports[2])
+        self.assertEqual(reports[0]["stage_verdict"], "OPEN_OPTIMIZE")
+        self.assertAlmostEqual(reports[0]["total_recoverable_e2e_pct"], 46.6)
+        legacy = parse_nsys_csv_summary("\n".join(rows), step_wall_ms=19)
+        for field in ("ops", "kernel_count"):
+            legacy.pop(field)
+        with self.assertRaisesRegex(ValueError, "Incomplete kernel coverage"):
+            _extract_measured_ops(legacy)
+        with self.assertRaises(ValueError):
+            analyze_roofline(hardware, specs, {})
+        with self.assertRaises(ValueError):
+            analyze_roofline(hardware, specs, {"kernel_1": float("nan")})
+
+    def test_profile_requires_numeric_durations_and_integer_coverage(self) -> None:
+        for invalid in (True, "1", None, -1, float("inf"), float("nan"), 10**500):
+            for profile in (
+                {"kernel": invalid},
+                {"ops": {"kernel": invalid}},
+                {"ops": {"kernel": 1}, "gpu_kernel_ms": invalid},
+                {"ops": {"kernel": 1}, "kernel_count": invalid},
+                {"top_kernels": [{"kernel": "kernel", "per_step_ms": invalid}], "gpu_kernel_ms": 1},
+            ):
+                with self.subTest(profile=profile), self.assertRaises(ValueError):
+                    _extract_measured_ops(profile)
+        for key in ("step_wall_ms", "gpu_union_active_ms"):
+            with self.assertRaises(ValueError):
+                analyze_roofline({}, {}, {"kernel": 1}, **{key: True})
+        with self.assertRaises(ValueError):
+            analyze_roofline({}, {}, {"kernel": True})
+
     def test_modal_ceilings_live_machine_toml_cpu_op_and_subms_decode(self) -> None:
         # 1) kaze-edge machine.toml `[bandwidth]` 8-key parsing
         with tempfile.TemporaryDirectory() as td:
@@ -1337,6 +1383,15 @@ class TestProfileAndTrace(unittest.TestCase):
                 r_miss = summarize_nsys_rep_file(db, step_wall_ms=0.0, steps=1, nvtx_range="no_such_range")
                 self.assertEqual(r_miss["gpu_union_active_ms"], 0.0)
                 self.assertEqual(r_miss["top_kernels"], [])
+
+                # A single symbol spanning two disjoint ranges contributes only its intersections.
+                with sqlite3.connect(db) as conn:
+                    conn.execute("INSERT INTO NVTX_EVENTS VALUES (1000000,2000000,'clip',NULL),(3000000,4000000,'clip',NULL)")
+                conn.close()
+                clipped = summarize_nsys_rep_file(db, nvtx_range="clip", top_k=0)
+                self.assertEqual(clipped["gpu_union_active_ms"], 2)
+                self.assertEqual(clipped["ops"], {"k_warmup": 2})
+                self.assertEqual(clipped["top_kernels"], [])
 
     def test_trace_cold_start_anthropic_codex_compaction_and_call_id(self) -> None:
         # 50-turn warm session (97% hit rate) with leading compaction stub + cold first usage must NOT false-alert

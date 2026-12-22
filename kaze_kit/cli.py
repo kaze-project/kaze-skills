@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 from pathlib import Path
 import sys
 from typing import Any, Sequence
@@ -51,7 +52,13 @@ from .profile import (
     summarize_nsys_rep_file,
     summarize_nsys_stats,
 )
-from .roofline import analyze_roofline, load_hardware_ceilings, render_roofline_markdown, write_roofline_outputs
+from .roofline import (
+    analyze_roofline,
+    duration_ms,
+    load_hardware_ceilings,
+    render_roofline_markdown,
+    write_roofline_outputs,
+)
 from .trace import (
     analyze_trace_records,
     check_deliverables,
@@ -89,21 +96,35 @@ def _req_repo_path(repo: Path, p: Path) -> Path:
 
 
 def _extract_measured_ops(meas_raw: Any) -> tuple[dict[str, float], float | None, float | None]:
-    """Accept `{op: ms}`, `{step_wall_ms, ops: {op: ms}}`, OR `profile nsys` `{step_wall_ms, gpu_union_active_ms, top_kernels: [...]}`."""
-    if isinstance(meas_raw, dict):
-        step_wall = meas_raw.get("step_wall_ms")
-        gpu_union = meas_raw.get("gpu_union_active_ms")
-        if "ops" in meas_raw and isinstance(meas_raw["ops"], dict):
-            return meas_raw["ops"], step_wall, gpu_union
-        if "top_kernels" in meas_raw and isinstance(meas_raw["top_kernels"], list):
-            ops = {
-                str(k["kernel"]): float(k["per_step_ms"])
-                for k in meas_raw["top_kernels"]
-                if isinstance(k, dict) and "kernel" in k and "per_step_ms" in k
-            }
-            return ops, step_wall, gpu_union
-        return {str(k): float(v) for k, v in meas_raw.items() if isinstance(v, (int, float))}, None, None
-    return {}, None, None
+    """Reject truncated rankings and summary-only exports before computing convergence."""
+    if not isinstance(meas_raw, dict):
+        raise ValueError("Expected a map of measured operator durations")
+    legacy = "ops" not in meas_raw and "top_kernels" in meas_raw
+    if legacy:
+        ops = {}
+        if not isinstance(meas_raw["top_kernels"], list):
+            raise ValueError("Expected a list of kernel timings")
+        for row in meas_raw["top_kernels"]:
+            if not isinstance(row, dict) or not isinstance(row.get("kernel"), str):
+                raise ValueError("Expected a named kernel timing")
+            key = row["kernel"]
+            ops[key] = ops.get(key, 0.0) + duration_ms(row.get("per_step_ms"))
+    elif isinstance(meas_raw.get("ops"), dict):
+        ops = {str(k): duration_ms(v) for k, v in meas_raw["ops"].items()}
+    elif any(k in meas_raw for k in ("step_wall_ms", "gpu_kernel_ms", "top_kernels")):
+        raise ValueError("Profile contains no complete operator timings")
+    else:
+        ops = {str(k): duration_ms(v) for k, v in meas_raw.items()}
+    if legacy and "gpu_kernel_ms" not in meas_raw:
+        raise ValueError("Top-K export has no coverage information. Re-run profile nsys")
+    if "kernel_count" in meas_raw and (type(meas_raw["kernel_count"]) is not int or len(ops) != meas_raw["kernel_count"]):
+        raise ValueError("Profile is missing kernel timings")
+    if "gpu_kernel_ms" in meas_raw:
+        # Historical top_kernels rows and gpu_kernel_ms were rounded to four decimals.
+        tolerance = 0.00005 * (1 + (len(meas_raw["top_kernels"]) if legacy else 0))
+        if not math.isclose(sum(ops.values()), duration_ms(meas_raw["gpu_kernel_ms"]), abs_tol=tolerance):
+            raise ValueError("Incomplete kernel coverage. Re-run profile nsys with full operator timings")
+    return ops, meas_raw.get("step_wall_ms"), meas_raw.get("gpu_union_active_ms")
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -551,18 +572,22 @@ def _dispatch(args: argparse.Namespace) -> int:
         return run_calibrate(args)
 
     if args.cmd == "roofline":
-        machine = load_hardware_ceilings(machine_path=args.machine, hw_profile_path=args.hw_profile)
-        specs_raw = json.loads(args.op_specs.read_text(encoding="utf-8"))
-        specs = specs_raw.get("ops", specs_raw) if isinstance(specs_raw, dict) else specs_raw
-        meas_raw = json.loads(args.measured.read_text(encoding="utf-8"))
-        measured_ops, step_wall, gpu_union_active = _extract_measured_ops(meas_raw)
-        report = analyze_roofline(
-            machine,
-            specs,
-            measured_ops,
-            step_wall_ms=step_wall,
-            gpu_union_active_ms=gpu_union_active,
-        )
+        try:
+            machine = load_hardware_ceilings(machine_path=args.machine, hw_profile_path=args.hw_profile)
+            specs_raw = json.loads(args.op_specs.read_text(encoding="utf-8"))
+            specs = specs_raw.get("ops", specs_raw) if isinstance(specs_raw, dict) else specs_raw
+            meas_raw = json.loads(args.measured.read_text(encoding="utf-8"))
+            measured_ops, step_wall, gpu_union_active = _extract_measured_ops(meas_raw)
+            report = analyze_roofline(
+                machine,
+                specs,
+                measured_ops,
+                step_wall_ms=step_wall,
+                gpu_union_active_ms=gpu_union_active,
+            )
+        except (OSError, ValueError, TypeError, KeyError, OverflowError) as exc:
+            sys.stderr.write(f"Invalid Roofline input: {exc}\n")
+            return 2
         if args.out_dir:
             write_roofline_outputs(args.out_dir, report)
         _emit(render_roofline_markdown(report) if args.markdown else report, as_json=not args.markdown)

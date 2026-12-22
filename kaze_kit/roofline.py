@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import math
 from pathlib import Path
 import tomllib
 from typing import Any
@@ -406,6 +407,19 @@ def _resolve_spec_for_measured_name(
     return None
 
 
+def duration_ms(value: Any) -> float:
+    """Require a finite JSON number. Booleans are not operator timings."""
+    if type(value) not in (int, float) or value < 0:
+        raise ValueError("Profile durations must be finite, nonnegative numbers")
+    try:
+        ms = float(value)
+    except OverflowError as exc:
+        raise ValueError("Profile duration exceeds the numeric range") from exc
+    if not math.isfinite(ms):
+        raise ValueError("Profile durations must be finite, nonnegative numbers")
+    return ms
+
+
 def analyze_roofline(
     machine: dict[str, Any],
     op_specs: list[dict[str, Any]] | dict[str, Any],
@@ -415,7 +429,13 @@ def analyze_roofline(
 ) -> dict[str, Any]:
     """Produce unified multi-engine + 4-modal SOL & Amdahl priority table."""
     machine_norm = _normalize_machine_bandwidths(machine)
-    total_measured = sum(max(0.0, float(v)) for v in measured_ops_ms.values())
+    total_measured = duration_ms(sum(duration_ms(v) for v in measured_ops_ms.values()))
+    if total_measured == 0:
+        raise ValueError("Measured durations must cover at least one active operator")
+    if step_wall_ms is not None:
+        step_wall_ms = duration_ms(step_wall_ms)
+    if gpu_union_active_ms is not None:
+        gpu_union_active_ms = duration_ms(gpu_union_active_ms)
     denom_ms = float(step_wall_ms) if (step_wall_ms and step_wall_ms > 0) else max(total_measured, 1e-9)
     active_ref_ms = (
         float(gpu_union_active_ms)

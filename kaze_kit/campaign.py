@@ -291,6 +291,14 @@ def _is_protected_path(rel_posix: str) -> bool:
     return False
 
 
+def _paths_overlap(path_a: str, path_b: str) -> bool:
+    a = path_a.strip().lstrip("./").rstrip("/")
+    b = path_b.strip().lstrip("./").rstrip("/")
+    if not a or not b:
+        return False
+    return a == b or a.startswith(b + "/") or b.startswith(a + "/")
+
+
 def _path_matches_owned(rel_posix: str, owned_files: list[str]) -> bool:
     norm = rel_posix.strip().lstrip("./")
     for own in owned_files:
@@ -496,15 +504,16 @@ def prepare_lane(
                         f"median_land_min={state.get('median_land_min')}). Pass --force only if justified."
                     )
 
-        req_files = sorted(set(owned_files or []))
+        req_files = sorted({f.strip().lstrip("./").rstrip("/") for f in (owned_files or []) if f.strip()})
         for f in req_files:
             if _is_protected_path(f):
                 raise RuntimeError(f"Cannot grant ownership of protected Trusted-Main path `{f}`.")
         for other_name, other in active_lanes.items():
-            overlap = set(req_files) & set(other.get("owned_files", []))
+            other_owned = list(other.get("owned_files", []))
+            overlap = sorted({f for f in req_files if any(_paths_overlap(f, o) for o in other_owned)})
             if overlap:
                 raise RuntimeError(
-                    f"File ownership conflict with active lane `{other_name}`: {sorted(overlap)}. "
+                    f"File ownership conflict with active lane `{other_name}`: {overlap}. "
                     "Keep concurrent lanes strictly file-disjoint (use modular scripts/gen/ops_*.py)."
                 )
 
@@ -804,6 +813,7 @@ def _build_and_gen_bundle(
     if run_static_audit:
         ptxas_dir = work_repo / "build" / target_key
         forbid_pats: list[str] = []
+        kt_cfg: dict[str, Any] = {}
         kt_path = main_repo / "kernels.toml"
         if kt_path.is_file():
             kt_cfg = tomllib.loads(kt_path.read_text(encoding="utf-8"))
@@ -823,10 +833,20 @@ def _build_and_gen_bundle(
                     raise RuntimeError(f"static_audit_failed:{log_p.name}:{audit['violations'][0]['code']}")
         if runtime == "kaze-edge" and src_kernels.is_dir() and shutil.which("nm") and shutil.which("objdump"):
             c_isa = target_key.split("-", 1)[1] if "-" in target_key else None
-            if c_isa == "scalar":
-                c_isa = None
+            cpu_kernels_cfg = kt_cfg.get("cpu_kernels", {}) if isinstance(kt_cfg, dict) else {}
+            cpu_forbid_map = kt_cfg.get("cpu_flags", {}).get("forbidden_isa", {}) if isinstance(kt_cfg, dict) else {}
+            default_forbid_isa: list[str] = list(cpu_forbid_map.get(c_isa or "", []))
+            # Prevent SIGILL on non-AVX512 x86_64 targets even when forbidden_isa is not explicitly configured.
+            if c_isa in ("scalar", "avx2", "avx_vnni") and not default_forbid_isa:
+                default_forbid_isa = [r"\bzmm\d+\b"]
             for so_p in sorted(src_kernels.glob("*.so")):
-                cpu_audit = audit_cpu_so_file(so_p, expected_isa=c_isa)
+                kspec = cpu_kernels_cfg.get(so_p.stem, {})
+                # Enforce ABI export + zero heap/thread leaks + forbidden_isa on every .so;
+                # only enforce strict specialized expected_isa when explicitly opted in per kernel.
+                req_isa = str(kspec.get("expected_isa", "")).strip() or None
+                if req_isa is None and kspec.get("require_simd") is True and c_isa and c_isa != "scalar":
+                    req_isa = c_isa
+                cpu_audit = audit_cpu_so_file(so_p, expected_isa=req_isa, forbidden_isa=default_forbid_isa or None)
                 if not cpu_audit["pass"]:
                     raise RuntimeError(f"static_audit_cpu_failed:{so_p.name}:{cpu_audit['violations'][0]['code']}")
 
@@ -920,6 +940,9 @@ def _reconcile_unlocked(repo: Path, run_dir: Path) -> dict[str, Any]:
                         q.pop("landing_pid", None)
                         info["reset_stale_landing"] += 1
                         changed = True
+                if state.get("bg_land_pid") is not None and not _pid_alive(int(state.get("bg_land_pid") or 0)):
+                    state.pop("bg_land_pid", None)
+                    changed = True
 
                 if changed:
                     state["updated_at"] = utc_now()
@@ -956,6 +979,11 @@ def land_next(
             popen_kwargs["start_new_session"] = True
         with log_path.open("w", encoding="utf-8") as lf:
             proc = subprocess.Popen(cmd, cwd=str(repo), env=env, stdout=lf, stderr=subprocess.STDOUT, **popen_kwargs)
+        with _state_lock(repo):
+            st_bg = json.loads((run_dir / "state.json").read_text(encoding="utf-8"))
+            st_bg["bg_land_pid"] = proc.pid
+            st_bg["updated_at"] = utc_now()
+            atomic_write_json(run_dir / "state.json", st_bg)
         return {"started_background": True, "pid": proc.pid, "log": str(log_path)}
 
     # Auto-heal any prior crashed landing before acquiring lock
@@ -1425,6 +1453,7 @@ def campaign_status(repo: Path, reconcile: bool = True, run_id: str | None = Non
         q for q in state.get("queue", [])
         if q.get("status") == "landing" and _pid_alive(int(q.get("landing_pid") or 0))
     ]
+    bg_pid_live = _pid_alive(int(state.get("bg_land_pid") or 0))
     active_lanes = [k for k, v in state.get("lanes", {}).items() if v.get("status") == "active"]
 
     if state["status"] in ("converged", "stopped", "stopped_circuit_breaker", "stopped_budget"):
@@ -1433,7 +1462,7 @@ def campaign_status(repo: Path, reconcile: bool = True, run_id: str | None = Non
         next_action = "PAUSED_QUOTA_RUN_RESUME"
     elif main_drifted:
         next_action = "MAIN_HEAD_DRIFTED_RESOLVE"
-    elif landing_live:
+    elif landing_live or bg_pid_live:
         next_action = "AWAIT_BG_LAND"
     elif queued:
         next_action = "LAND_QUEUE"

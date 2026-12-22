@@ -79,57 +79,73 @@ def format_gpu_spec(gpu: str | int | list[int]) -> str:
 
 
 def resolve_main_repo(repo: Path) -> Path:
-    """Resolve primary repo root safely from secondary worktrees, nested dirs, or shared clones."""
-    repo = repo.resolve()
-    # 1. Shared clone alternates (`.git/objects/info/alternates`) point directly at primary `.git/objects`
-    alt_file = repo / ".git" / "objects" / "info" / "alternates"
-    if alt_file.is_file():
-        for line in alt_file.read_text(encoding="utf-8", errors="replace").splitlines():
-            line = line.strip()
-            if line and not line.startswith("#"):
-                alt = Path(line)
-                if alt.name == "objects" and alt.parent.name == ".git":
-                    return alt.parent.parent.resolve()
+    """Resolve primary repo root safely from secondary worktrees, nested dirs, or multi-hop shared clones."""
+    cur = repo.resolve()
+    seen: set[Path] = set()
+    while cur not in seen:
+        seen.add(cur)
+        # 1. Shared clone alternates (`.git/objects/info/alternates`) point at parent `.git/objects`
+        alt_file = cur / ".git" / "objects" / "info" / "alternates"
+        if alt_file.is_file():
+            jumped = False
+            for line in alt_file.read_text(encoding="utf-8", errors="replace").splitlines():
+                line = line.strip()
+                if line and not line.startswith("#"):
+                    alt = Path(line)
+                    if not alt.is_absolute():
+                        alt = (alt_file.parent / alt).resolve()
+                    else:
+                        alt = alt.resolve()
+                    if alt.name == "objects" and alt.parent.name == ".git":
+                        cur = alt.parent.parent.resolve()
+                        jumped = True
+                        break
+            if jumped:
+                continue
 
-    # 2. Secondary worktree `.git` file pointing at `<main>/.git/worktrees/<name>`
-    marker = repo / ".git"
-    if marker.is_file():
-        text = marker.read_text(encoding="utf-8", errors="replace").strip()
-        if text.startswith("gitdir:"):
-            gitdir = Path(text.split(":", 1)[1].strip())
-            if not gitdir.is_absolute():
-                gitdir = (repo / gitdir).resolve()
-            commondir_file = gitdir / "commondir"
-            if commondir_file.is_file():
-                common = Path(commondir_file.read_text(encoding="utf-8", errors="replace").strip())
-                if not common.is_absolute():
-                    common = (gitdir / common).resolve()
-                return common.parent
+        # 2. Secondary worktree `.git` file pointing at `<main>/.git/worktrees/<name>`
+        marker = cur / ".git"
+        if marker.is_file():
+            text = marker.read_text(encoding="utf-8", errors="replace").strip()
+            if text.startswith("gitdir:"):
+                gitdir = Path(text.split(":", 1)[1].strip())
+                if not gitdir.is_absolute():
+                    gitdir = (cur / gitdir).resolve()
+                commondir_file = gitdir / "commondir"
+                if commondir_file.is_file():
+                    common = Path(commondir_file.read_text(encoding="utf-8", errors="replace").strip())
+                    if not common.is_absolute():
+                        common = (gitdir / common).resolve()
+                    if common.name == ".git":
+                        cur = common.parent.resolve()
+                        continue
 
-    # 3. Fallback to `git rev-parse --git-common-dir` for subdirectories inside a repo/worktree
-    if not marker.exists():
-        try:
-            proc = subprocess.run(
-                ["git", "rev-parse", "--git-common-dir"],
-                cwd=str(repo),
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                check=False,
-                timeout=5,
-            )
-            if proc.returncode == 0 and proc.stdout.strip():
-                common = Path(proc.stdout.strip())
-                if not common.is_absolute():
-                    common = (repo / common).resolve()
-                else:
-                    common = common.resolve()
-                if common.name == ".git":
-                    return common.parent
-        except Exception:
-            pass
-    return repo
+        # 3. Fallback to `git rev-parse --git-common-dir` for subdirectories inside a repo/worktree/shared clone
+        if not marker.exists():
+            try:
+                proc = subprocess.run(
+                    ["git", "rev-parse", "--git-common-dir"],
+                    cwd=str(cur),
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    check=False,
+                    timeout=5,
+                )
+                if proc.returncode == 0 and proc.stdout.strip():
+                    common = Path(proc.stdout.strip())
+                    if not common.is_absolute():
+                        common = (cur / common).resolve()
+                    else:
+                        common = common.resolve()
+                    if common.name == ".git":
+                        cur = common.parent.resolve()
+                        continue
+            except Exception:
+                pass
+        break
+    return cur
 
 
 def _host_lock_dir() -> Path:
@@ -363,16 +379,22 @@ def query_gpu_processes(gpu_ids: list[int]) -> dict[str, Any]:
         return {"ok": False, "error": proc.stderr.strip() or f"rc={proc.returncode}", "processes": []}
 
     out = proc.stdout.strip()
-    if not out or "[Not Supported]" in out:
-        return {"ok": True, "uma_unsupported": "[Not Supported]" in out, "processes": []}
+    if not out:
+        return {"ok": True, "gpu_ids": gpu_ids, "processes": []}
 
-    procs: list[dict[str, str]] = []
+    procs: list[dict[str, str | None]] = []
     for line in out.splitlines():
         cols = [c.strip() for c in line.split(",")]
-        if len(cols) >= 4:
-            procs.append(
-                {"gpu_uuid": cols[0], "pid": cols[1], "name": cols[2], "used_mib": cols[3]}
+        if len(cols) >= 3 and cols[1].isdigit():
+            used_raw = cols[3] if len(cols) >= 4 else ""
+            used_mib: str | None = (
+                None if (not used_raw or used_raw.startswith("[")) else used_raw
             )
+            procs.append(
+                {"gpu_uuid": cols[0], "pid": cols[1], "name": cols[2], "used_mib": used_mib}
+            )
+    if not procs and "[Not Supported]" in out:
+        return {"ok": True, "gpu_ids": gpu_ids, "uma_unsupported": True, "processes": []}
     return {"ok": True, "gpu_ids": gpu_ids, "processes": procs}
 
 
@@ -480,29 +502,38 @@ def run_with_lease(
 
 def parse_buddyinfo_2mib_mib(text: str, page_size_bytes: int = 4096) -> dict[str, Any]:
     """Parse Linux `/proc/buddyinfo` to estimate contiguous >= 2 MiB physical memory."""
+    if page_size_bytes <= 0:
+        page_size_bytes = 4096
     target_order = 0
     while (page_size_bytes << target_order) < (2 * 1024 * 1024):
         target_order += 1
+    block_mib = max(1, (page_size_bytes << target_order) // (1024 * 1024))
 
-    total_2mib_blocks = 0
+    total_blocks = 0
     zones: list[dict[str, Any]] = []
+    per_node_mib: dict[int, int] = {}
     line_re = re.compile(r"Node\s+(\d+),\s+zone\s+(\S+)\s+(.*)")
     for line in text.splitlines():
         m = line_re.search(line)
         if not m:
             continue
+        node_id = int(m.group(1))
         counts = [int(x) for x in m.group(3).split() if x.isdigit()]
         zone_blocks = 0
         for order, cnt in enumerate(counts):
             if order >= target_order:
                 zone_blocks += cnt * (1 << (order - target_order))
-        total_2mib_blocks += zone_blocks
+        zone_mib = zone_blocks * block_mib
+        total_blocks += zone_blocks
+        per_node_mib[node_id] = per_node_mib.get(node_id, 0) + zone_mib
         zones.append(
-            {"node": int(m.group(1)), "zone": m.group(2), "contiguous_2mib_mib": zone_blocks * 2}
+            {"node": node_id, "zone": m.group(2), "contiguous_2mib_mib": zone_mib}
         )
     return {
         "page_size_bytes": page_size_bytes,
         "target_order": target_order,
-        "contiguous_2mib_mib": total_2mib_blocks * 2,
+        "block_mib": block_mib,
+        "contiguous_2mib_mib": total_blocks * block_mib,
+        "per_node_2mib_mib": {str(k): v for k, v in sorted(per_node_mib.items())},
         "zones": zones,
     }

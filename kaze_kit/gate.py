@@ -8,6 +8,7 @@ unrecognized invariant statuses, and empty or multi-JSON runtime output.
 from __future__ import annotations
 
 import dataclasses
+import hashlib
 import json
 import math
 import os
@@ -23,6 +24,36 @@ from .adapters.base import RuntimeAdapter
 from .lock import acquire_lease, parse_gpu_ids, resolve_main_repo
 
 ALLOWED_INVARIANT_STATUSES = frozenset({"pass", "not_applicable"})
+
+
+def _resolve_explore_baseline_kl(repo: Path) -> float | None:
+    """If inside `.kaze/explore/<topic>/worktree` or `.kaze/integrate/<combo>/worktree`, read `master_baseline_kl`."""
+    try:
+        r = repo.resolve()
+        if r.name == "worktree" and r.parent.parent.name in ("explore", "integrate"):
+            st_file = r.parent / "state.json"
+            if st_file.is_file():
+                st = json.loads(st_file.read_text(encoding="utf-8"))
+                val = _as_finite_float(st.get("master_baseline_kl"))
+                if val is not None and val > 0.0:
+                    return val
+    except Exception:
+        pass
+    return None
+
+
+def _hash_dir_files(root: Path) -> dict[str, str]:
+    out: dict[str, str] = {}
+    if not root.is_dir():
+        return out
+    for p in sorted(root.rglob("*")):
+        if p.is_file() and not p.is_symlink():
+            h = hashlib.sha256()
+            with p.open("rb") as fh:
+                for chunk in iter(lambda: fh.read(65536), b""):
+                    h.update(chunk)
+            out[p.relative_to(root).as_posix()] = h.hexdigest()
+    return out
 
 
 def _as_finite_float(val: Any) -> float | None:
@@ -111,7 +142,7 @@ def validate_bench_compare_anti_goodhart(
         if cs < rs:
             return False, f"candidate_clamped_seqs:{cs}<{rs}", {"ref_seqs": rs, "cand_seqs": cs}
 
-    if payload.get("consistent_pairs") is False and not allow_neutral_warm:
+    if payload.get("consistent_pairs") is False and not (allow_neutral_warm or is_guard):
         return False, "inconsistent_abba_pairs", {"delta_pct": round(delta_pct, 4)}
 
     metrics = {
@@ -151,7 +182,10 @@ def validate_logits_verdict(
 
     if payload.get("pass") is not True:
         reason = str(payload.get("reason") or ("logits_missing_pass_true" if "pass" not in payload else "logits_failed"))
-        return False, reason, {"pass": payload.get("pass")}
+        details: dict[str, Any] = {"pass": payload.get("pass")}
+        if isinstance(payload.get("logits"), dict):
+            details["logits"] = payload["logits"]
+        return False, reason, details
 
     logits = payload.get("logits")
     if not isinstance(logits, dict):
@@ -315,11 +349,14 @@ def run_g0_static(
     if require_check_script and not chk.is_file():
         return GateVerdict("G0", False, f"missing_check_script:{chk}", time.monotonic() - t0)
     if chk.is_file():
+        chk_text = chk.read_text(encoding="utf-8", errors="replace")
         chk_args = [str(chk), "--mode", check_mode, "--no-verify"]
-        if profile:
-            chk_text = chk.read_text(encoding="utf-8", errors="replace")
-            if "--profile" in chk_text:
-                chk_args += ["--profile", profile]
+        if "--repo-root" in chk_text:
+            chk_args += ["--repo-root", str(repo.resolve())]
+        if "--manifest" in chk_text and manifest.is_file():
+            chk_args += ["--manifest", str(manifest.resolve())]
+        if profile and "--profile" in chk_text:
+            chk_args += ["--profile", profile]
         if adapter.runtime_name == "kaze-edge":
             machine = resolve_main_repo(repo) / KAZE_DIR / MACHINE_FILE
             if machine.is_file():
@@ -420,26 +457,73 @@ def run_record_anchor(
     questions: Path | None = None,
     capacity: int | None = None,
     logits_buffer: str | None = None,
+    steps: int | None = None,
+    prompt: str | None = None,
+    tokens: str | None = None,
+    decode_tokens: str | None = None,
+    tokenizer: Path | None = None,
+    seed: int | None = None,
+    meta_out: Path | None = None,
 ) -> GateVerdict:
-    """Record frozen Golden Anchor logits under GPU lease."""
+    """Record frozen Golden Anchor logits under GPU lease and emit SHA-256 provenance."""
     t0 = time.monotonic()
     gpu_ids = parse_gpu_ids(gpu)
+    existed_before = out_dir.exists()
     out_dir.mkdir(parents=True, exist_ok=True)
     with acquire_lease(repo, gpu_ids, host_bench=False):
+        cmd_kwargs: dict[str, Any] = {
+            "gpu": gpu,
+            "questions": questions,
+            "capacity": capacity,
+            "logits_buffer": logits_buffer,
+        }
+        for k, val in (
+            ("steps", steps),
+            ("prompt", prompt),
+            ("tokens", tokens),
+            ("decode_tokens", decode_tokens),
+            ("tokenizer", tokenizer),
+            ("seed", seed),
+        ):
+            if val is not None:
+                cmd_kwargs[k] = val
         res = adapter.run_json(
             adapter.cmd_test_logits_record(
                 manifest,
                 kernels_dir,
                 weights,
                 out_dir,
-                gpu=gpu,
-                questions=questions,
-                capacity=capacity,
-                logits_buffer=logits_buffer,
+                **cmd_kwargs,
             ),
             timeout=1200,
         )
         ok = res.returncode == 0 and isinstance(res.parsed, dict) and res.parsed.get("pass") is True
+        if not ok and not existed_before and out_dir.is_dir() and not any(out_dir.iterdir()):
+            try:
+                out_dir.rmdir()
+            except OSError:
+                pass
+        meta_written: str | None = None
+        anchor_hashes: dict[str, str] = {}
+        if ok:
+            anchor_hashes = _hash_dir_files(out_dir)
+            if meta_out is not None:
+                meta_out.parent.mkdir(parents=True, exist_ok=True)
+                manifest_sha = ""
+                if manifest.is_file():
+                    manifest_sha = hashlib.sha256(manifest.read_bytes()).hexdigest()
+                meta_payload = {
+                    "runtime": adapter.runtime_name,
+                    "manifest": str(manifest),
+                    "manifest_sha256": manifest_sha,
+                    "out_dir": str(out_dir),
+                    "questions": str(questions) if questions is not None else None,
+                    "steps": steps,
+                    "seed": seed,
+                    "files": anchor_hashes,
+                }
+                meta_out.write_text(json.dumps(meta_payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+                meta_written = str(meta_out)
         return GateVerdict(
             "ANCHOR",
             ok,
@@ -447,7 +531,13 @@ def run_record_anchor(
                 "anchor_record_invalid_json" if res.returncode == 0 else f"anchor_record_failed_rc_{res.returncode}"
             ),
             time.monotonic() - t0,
-            {"out_dir": str(out_dir), "parsed": res.parsed, "stderr": res.stderr[-1500:]},
+            {
+                "out_dir": str(out_dir),
+                "meta_out": meta_written,
+                "file_count": len(anchor_hashes),
+                "parsed": res.parsed,
+                "stderr": res.stderr[-1500:],
+            },
         )
 
 
@@ -465,11 +555,15 @@ def run_g2_fast_correctness(
     kl_limit: float | None = None,
     median_kl_limit: float | None = None,
     max_regret_1: int | None = None,
+    rows: int | None = None,
+    capacity: int | None = None,
+    logits_buffer: str | None = None,
     logits_first: bool = False,
     skip_span: bool = False,
 ) -> GateVerdict:
     t0 = time.monotonic()
     gpu_ids = parse_gpu_ids(gpu)
+    eff_kl = kl_limit if kl_limit is not None else _resolve_explore_baseline_kl(repo)
     if not skip_span and (ref_manifest is None or ref_kernels is None):
         return GateVerdict("G2", False, "missing_ref_for_span", time.monotonic() - t0)
 
@@ -480,39 +574,58 @@ def run_g2_fast_correctness(
             timeout=600,
         )
         if span.returncode != 0 or not _span_payload_ok(span.parsed):
-            reason = "span_invalid_or_empty_json" if span.returncode == 0 and span.parsed is None else "span_diff_failed"
+            if span.returncode == 2 or (isinstance(span.parsed, dict) and span.parsed.get("verdict") == "inconclusive"):
+                reason = "span_diff_inconclusive"
+            elif span.returncode == 0 and span.parsed is None:
+                reason = "span_invalid_or_empty_json"
+            else:
+                reason = "span_diff_failed"
             return False, reason, {"span": span.parsed, "stderr": span.stderr[-1500:]}
         return True, "span_pass", {"span": span.parsed}
 
     def _run_logits() -> tuple[bool, str, dict[str, Any]]:
         if not anchor_dir.exists():
             return False, "missing_golden_anchor", {"anchor_dir": str(anchor_dir)}
+        check_kwargs: dict[str, Any] = {
+            "gpu": gpu,
+            "max_prompts": max_prompts,
+            "kl_limit": eff_kl,
+            "median_kl_limit": median_kl_limit,
+            "max_regret_1": max_regret_1,
+        }
+        if rows is not None:
+            check_kwargs["rows"] = rows
+        if capacity is not None:
+            check_kwargs["capacity"] = capacity
+        if logits_buffer:
+            check_kwargs["logits_buffer"] = logits_buffer
         logits = adapter.run_json(
             adapter.cmd_test_logits_check(
                 cand_manifest,
                 cand_kernels,
                 weights,
                 anchor_dir,
-                gpu=gpu,
-                max_prompts=max_prompts,
-                kl_limit=kl_limit,
-                median_kl_limit=median_kl_limit,
-                max_regret_1=max_regret_1,
+                **check_kwargs,
             ),
             timeout=600,
         )
-        if logits.returncode != 0 or not logits.parsed:
-            return False, f"logits_exec_failed_rc_{logits.returncode}", {
-                "stderr": logits.stderr[-1500:],
-                "parsed": logits.parsed,
-            }
-        ok, reason, summary = validate_logits_verdict(
-            logits.parsed,
-            kl_limit=kl_limit,
-            median_kl_limit=median_kl_limit,
-            max_regret_1=max_regret_1,
-        )
-        return ok, reason, {"logits": summary}
+        if isinstance(logits.parsed, dict) and logits.parsed:
+            ok, reason, summary = validate_logits_verdict(
+                logits.parsed,
+                kl_limit=eff_kl,
+                median_kl_limit=median_kl_limit,
+                max_regret_1=max_regret_1,
+            )
+            if logits.returncode != 0 and ok:
+                return False, f"logits_exec_failed_rc_{logits.returncode}", {
+                    "stderr": logits.stderr[-1500:],
+                    "logits": summary,
+                }
+            return ok, reason, {"logits": summary, **({"stderr": logits.stderr[-1500:]} if not ok else {})}
+        return False, f"logits_exec_failed_rc_{logits.returncode}", {
+            "stderr": logits.stderr[-1500:],
+            "parsed": logits.parsed,
+        }
 
     with acquire_lease(repo, gpu_ids, host_bench=False):
         if skip_span:
@@ -572,9 +685,20 @@ def run_g3_g4_abba(
                 screen_first=screen_first,
                 screen_min_delta_pct=screen_thresh,
                 fail_on_dropped=True,
+                watchdog_secs=1500,
             ),
             timeout=1800,
         )
+        if isinstance(serve.parsed, dict) and serve.parsed:
+            ok, reason, serve_metrics = validate_bench_compare_anti_goodhart(
+                serve.parsed,
+                min_gain_pct=min_gain_pct,
+                max_guard_regress_pct=max_guard_regress_pct,
+                allow_neutral_warm=allow_neutral_warm,
+                is_guard=False,
+            )
+            if not ok:
+                return GateVerdict("G3/G4", False, reason, time.monotonic() - t0, {"serve": serve_metrics})
         if serve.returncode != 0 or not serve.parsed:
             return GateVerdict(
                 "G3/G4",
@@ -583,15 +707,6 @@ def run_g3_g4_abba(
                 time.monotonic() - t0,
                 {"stderr": serve.stderr[-1500:], "parsed": serve.parsed},
             )
-        ok, reason, serve_metrics = validate_bench_compare_anti_goodhart(
-            serve.parsed,
-            min_gain_pct=min_gain_pct,
-            max_guard_regress_pct=max_guard_regress_pct,
-            allow_neutral_warm=allow_neutral_warm,
-            is_guard=False,
-        )
-        if not ok:
-            return GateVerdict("G3/G4", False, reason, time.monotonic() - t0, {"serve": serve_metrics})
 
         guard_metrics: dict[str, Any] = {}
         if guard_workload is not None:
@@ -607,25 +722,27 @@ def run_g3_g4_abba(
                     abba_rounds=1,
                     screen_first=False,
                     fail_on_dropped=True,
+                    watchdog_secs=1500,
                 ),
                 timeout=1800,
             )
+            if isinstance(guard.parsed, dict) and guard.parsed:
+                g_ok, g_reason, guard_metrics = validate_bench_compare_anti_goodhart(
+                    guard.parsed,
+                    max_guard_regress_pct=max_guard_regress_pct,
+                    is_guard=True,
+                )
+                if not g_ok:
+                    return GateVerdict(
+                        "G4", False, g_reason, time.monotonic() - t0, {"serve": serve_metrics, "guard": guard_metrics}
+                    )
             if guard.returncode != 0 or not guard.parsed:
                 return GateVerdict(
                     "G4",
                     False,
                     f"guard_bench_failed_rc_{guard.returncode}",
                     time.monotonic() - t0,
-                    {"serve": serve_metrics, "stderr": guard.stderr[-1500:]},
-                )
-            g_ok, g_reason, guard_metrics = validate_bench_compare_anti_goodhart(
-                guard.parsed,
-                max_guard_regress_pct=max_guard_regress_pct,
-                is_guard=True,
-            )
-            if not g_ok:
-                return GateVerdict(
-                    "G4", False, g_reason, time.monotonic() - t0, {"serve": serve_metrics, "guard": guard_metrics}
+                    {"serve": serve_metrics, "stderr": guard.stderr[-1500:], "parsed": guard.parsed},
                 )
         return GateVerdict(
             "G4", True, "g4_pass", time.monotonic() - t0, {"serve": serve_metrics, "guard": guard_metrics}
@@ -663,22 +780,37 @@ def run_g5_milestone(
         if not inv_ok:
             return GateVerdict("G5", False, inv_reason, time.monotonic() - t0, {"invariants": inv_sum})
 
+        eff_kl = kl_limit if kl_limit is not None else _resolve_explore_baseline_kl(repo)
         logits = adapter.run_json(
             adapter.cmd_test_logits_check(
-                manifest, kernels_dir, weights, anchor_dir, gpu=gpu, max_prompts=None, kl_limit=kl_limit
+                manifest, kernels_dir, weights, anchor_dir, gpu=gpu, max_prompts=None, kl_limit=eff_kl
             ),
             timeout=1200,
         )
-        if logits.returncode != 0 or not logits.parsed:
+        if isinstance(logits.parsed, dict) and logits.parsed:
+            l_ok, l_reason, l_sum = validate_logits_verdict(logits.parsed, kl_limit=eff_kl)
+            if logits.returncode != 0 and l_ok:
+                return GateVerdict(
+                    "G5",
+                    False,
+                    f"full_logits_exec_failed_rc_{logits.returncode}",
+                    time.monotonic() - t0,
+                    {"invariants": inv_sum, "logits": l_sum, "stderr": logits.stderr[-1500:]},
+                )
             return GateVerdict(
                 "G5",
-                False,
-                f"full_logits_exec_failed_rc_{logits.returncode}",
+                l_ok,
+                l_reason,
                 time.monotonic() - t0,
-                {"invariants": inv_sum, "stderr": logits.stderr[-1500:]},
+                {"invariants": inv_sum, "logits": l_sum, **({"stderr": logits.stderr[-1500:]} if not l_ok else {})},
             )
-        l_ok, l_reason, l_sum = validate_logits_verdict(logits.parsed, kl_limit=kl_limit)
-        return GateVerdict("G5", l_ok, l_reason, time.monotonic() - t0, {"invariants": inv_sum, "logits": l_sum})
+        return GateVerdict(
+            "G5",
+            False,
+            f"full_logits_exec_failed_rc_{logits.returncode}",
+            time.monotonic() - t0,
+            {"invariants": inv_sum, "stderr": logits.stderr[-1500:]},
+        )
 
 
 def write_verdict_json(out_path: Path, verdict: GateVerdict) -> None:

@@ -81,6 +81,9 @@ class RuntimeAdapter(ABC):
     def _machine_args(self) -> list[str]:
         return []
 
+    def _gpu_arg(self, gpu: int | str) -> str:
+        return format_gpu_spec(gpu)
+
     # --- Unified 6-Verb JSON Agent Control Plane (`control_plane_version >= 1`) ---
 
     def cmd_workload_from_trace(
@@ -99,6 +102,7 @@ class RuntimeAdapter(ABC):
             "--out",
             str(out_path),
             "--json",
+            *self._machine_args(),
         ]
 
     def cmd_contract(self) -> list[str]:
@@ -107,7 +111,7 @@ class RuntimeAdapter(ABC):
     def cmd_calibrate(self, out_path: Path, gpu: int | str | None = None, nvme_dir: Path | None = None) -> list[str]:
         cmd = [self.resolve_binary(), "calibrate", "--out", str(out_path), "--json"]
         if gpu is not None:
-            cmd += ["--gpu", format_gpu_spec(gpu)]
+            cmd += ["--gpu", self._gpu_arg(gpu)]
         if nvme_dir is not None and self.has_nvme_pack:
             cmd += ["--nvme-dir", str(nvme_dir)]
         return cmd
@@ -121,8 +125,8 @@ class RuntimeAdapter(ABC):
         cmd = [self.resolve_binary(), "verify", str(manifest), "--json", *self._machine_args()]
         if kernels_dir is not None:
             cmd += ["--kernels", str(kernels_dir)]
-        if check_abi:
-            cmd.append("--check-abi")
+            if check_abi:
+                cmd.append("--check-abi")
         return cmd
 
     def cmd_test_invariants(
@@ -142,7 +146,7 @@ class RuntimeAdapter(ABC):
             "--kernels",
             str(kernels_dir),
             "--gpu",
-            format_gpu_spec(gpu),
+            self._gpu_arg(gpu),
             "--json",
             *self._machine_args(),
             *self._weight_args(weights),
@@ -173,7 +177,7 @@ class RuntimeAdapter(ABC):
             "--cand-kernels",
             str(cand_kernels),
             "--gpu",
-            format_gpu_spec(gpu),
+            self._gpu_arg(gpu),
             "--json",
             *self._machine_args(),
             *self._weight_args(weights),
@@ -189,6 +193,12 @@ class RuntimeAdapter(ABC):
         questions: Path | None = None,
         capacity: int | None = None,
         logits_buffer: str | None = None,
+        steps: int | None = None,
+        prompt: str | None = None,
+        tokens: str | None = None,
+        decode_tokens: str | None = None,
+        tokenizer: Path | None = None,
+        seed: int | None = None,
     ) -> list[str]:
         cmd = [
             self.resolve_binary(),
@@ -200,7 +210,7 @@ class RuntimeAdapter(ABC):
             "--kernels",
             str(kernels_dir),
             "--gpu",
-            format_gpu_spec(gpu),
+            self._gpu_arg(gpu),
             "--out",
             str(out_dir),
             "--json",
@@ -213,6 +223,18 @@ class RuntimeAdapter(ABC):
             cmd += ["--capacity", str(capacity)]
         if logits_buffer:
             cmd += ["--logits-buffer", logits_buffer]
+        if steps is not None:
+            cmd += ["--steps", str(steps)]
+        if prompt is not None:
+            cmd += ["--prompt", prompt]
+        if tokens is not None:
+            cmd += ["--tokens", tokens]
+        if decode_tokens is not None:
+            cmd += ["--decode-tokens", decode_tokens]
+        if tokenizer is not None:
+            cmd += ["--tokenizer", str(tokenizer)]
+        if seed is not None:
+            cmd += ["--seed", str(seed)]
         return cmd
 
     def cmd_test_logits_check(
@@ -242,7 +264,7 @@ class RuntimeAdapter(ABC):
             "--ref",
             str(anchor_dir),
             "--gpu",
-            format_gpu_spec(gpu),
+            self._gpu_arg(gpu),
             "--json",
             *self._machine_args(),
             *self._weight_args(weights),
@@ -293,7 +315,7 @@ class RuntimeAdapter(ABC):
             "--workload",
             str(workload),
             "--gpu",
-            format_gpu_spec(gpu),
+            self._gpu_arg(gpu),
             "--abba-rounds",
             str(abba_rounds),
             "--json",

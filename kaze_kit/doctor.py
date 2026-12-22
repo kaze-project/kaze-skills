@@ -1,11 +1,19 @@
-"""1-second pre-flight `kaze-kit doctor`: contract parity, UMA 2MiB health, locks, .venv."""
+"""1-second pre-flight `kaze-kit doctor`: contract parity, UMA 2MiB health, host platform, locks, .venv."""
 
 from __future__ import annotations
 
+import json
 import os
 from pathlib import Path
+import platform
 import subprocess
+import tomllib
 from typing import Any
+
+try:
+    import resource
+except ImportError:  # pragma: no cover - Windows fallback
+    resource = None  # type: ignore[assignment]
 
 from . import CONTROL_PLANE_MIN_VERSION, HW_PROFILE_FILE, KAZE_DIR, MACHINE_FILE
 from .adapters import detect_runtime, get_adapter
@@ -32,20 +40,186 @@ def _check_git_clean(repo: Path) -> dict[str, Any]:
     return {"ok": len(dirty) == 0, "is_repo": True, "dirty_count": len(dirty), "dirty": dirty[:20]}
 
 
-def _check_uma_fragmentation(min_contiguous_gib: float = 4.0) -> dict[str, Any]:
+def _read_meminfo_gib() -> dict[str, float]:
+    mi = Path("/proc/meminfo")
+    if not mi.is_file():
+        return {}
+    out: dict[str, float] = {}
+    for line in mi.read_text(encoding="utf-8", errors="replace").splitlines():
+        if line.startswith(("MemTotal:", "MemAvailable:", "Cached:")):
+            parts = line.split()
+            if len(parts) >= 2 and parts[1].isdigit():
+                out[parts[0].rstrip(":").lower()] = round(int(parts[1]) / (1024.0 * 1024.0), 2)
+    return out
+
+
+def _detect_is_uma(machine_toml: Path, hw_profile_json: Path, skip_gpu: bool) -> bool | None:
+    if machine_toml.is_file():
+        try:
+            m = tomllib.loads(machine_toml.read_text(encoding="utf-8"))
+            if isinstance(m.get("gpu", {}).get("integrated"), bool):
+                return bool(m["gpu"]["integrated"])
+        except Exception:
+            pass
+    if hw_profile_json.is_file():
+        try:
+            hw = json.loads(hw_profile_json.read_text(encoding="utf-8"))
+            if isinstance(hw.get("device", {}).get("integrated"), bool):
+                return bool(hw["device"]["integrated"])
+        except Exception:
+            pass
+    if not skip_gpu:
+        try:
+            proc = subprocess.run(
+                ["nvidia-smi", "--query-gpu=memory.total", "--format=csv,noheader,nounits"],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                check=False,
+                timeout=5,
+            )
+            if proc.returncode == 0:
+                first = proc.stdout.strip().splitlines()[0].strip() if proc.stdout.strip() else ""
+                if first and (first.startswith("[") or first.upper() == "N/A"):
+                    return True
+                if first.isdigit():
+                    return False
+        except Exception:
+            pass
+    return None
+
+
+def _probe_cpu_isa() -> tuple[str, list[str]]:
+    mach = platform.machine().lower()
+    ci = Path("/proc/cpuinfo")
+    if not ci.is_file():
+        return "scalar", []
+    sets: list[set[str]] = []
+    for line in ci.read_text(encoding="utf-8", errors="replace").splitlines():
+        if ":" not in line:
+            continue
+        k, v = line.split(":", 1)
+        kl = k.strip().lower()
+        if (mach in ("x86_64", "amd64") and kl == "flags") or (
+            mach in ("aarch64", "arm64") and kl == "features"
+        ):
+            toks = set(v.strip().lower().split())
+            if toks:
+                sets.append(toks)
+    if not sets:
+        return "scalar", []
+    common = set.intersection(*sets)
+    if mach in ("x86_64", "amd64"):
+        detected = [
+            f
+            for f in ("avx2", "avx_vnni", "avx512f", "avx512_vnni", "avx512_bf16", "amx_tile", "amx_bf16", "amx_int8")
+            if f in common
+        ]
+        if {"amx_tile", "amx_bf16", "amx_int8"} <= common:
+            tier = "amx"
+        elif {"avx512f", "avx512_bf16"} <= common:
+            tier = "avx512_bf16"
+        elif {"avx512f", "avx512_vnni"} <= common:
+            tier = "avx512_vnni"
+        elif {"avx512f", "avx512bw", "avx512vl"} <= common:
+            tier = "avx512"
+        elif {"avx2", "avx_vnni"} <= common:
+            tier = "avx_vnni"
+        elif "avx2" in common:
+            tier = "avx2"
+        else:
+            tier = "scalar"
+        return tier, detected
+    if mach in ("aarch64", "arm64"):
+        detected = [f for f in ("asimd", "neon", "asimddp", "bf16", "i8mm", "sve", "sve2") if f in common]
+        if "sve2" in common:
+            tier = "sve2"
+        elif "sve" in common:
+            tier = "sve"
+        elif "i8mm" in common:
+            tier = "i8mm"
+        elif "bf16" in common:
+            tier = "bf16"
+        elif "asimddp" in common:
+            tier = "dotprod"
+        elif "asimd" in common or "neon" in common:
+            tier = "neon"
+        else:
+            tier = "scalar"
+        return tier, detected
+    return "scalar", []
+
+
+def _check_host_platform() -> dict[str, Any]:
+    arch = platform.machine()
+    cpu_isa, cpu_features = _probe_cpu_isa()
+    memlock: dict[str, Any] = {"checked": False}
+    if resource is not None and hasattr(resource, "RLIMIT_MEMLOCK"):
+        try:
+            soft, hard = resource.getrlimit(resource.RLIMIT_MEMLOCK)
+            inf = getattr(resource, "RLIM_INFINITY", -1)
+            memlock = {
+                "checked": True,
+                "soft_bytes": soft,
+                "hard_bytes": hard,
+                "unlimited": soft == inf,
+            }
+        except OSError:
+            pass
+    numa_online = None
+    numa_nodes = 1
+    online_path = Path("/sys/devices/system/node/online")
+    if online_path.is_file():
+        numa_online = online_path.read_text(encoding="utf-8", errors="replace").strip()
+        cnt = 0
+        for part in numa_online.split(","):
+            part = part.strip()
+            if "-" in part:
+                a, b = part.split("-", 1)
+                if a.isdigit() and b.isdigit():
+                    cnt += max(0, int(b) - int(a) + 1)
+            elif part.isdigit():
+                cnt += 1
+        if cnt > 0:
+            numa_nodes = cnt
+    return {
+        "arch": arch,
+        "cpu_isa": cpu_isa,
+        "cpu_features": cpu_features,
+        "memlock": memlock,
+        "numa_online": numa_online,
+        "numa_nodes": numa_nodes,
+        "meminfo_gib": _read_meminfo_gib(),
+    }
+
+
+def _check_uma_fragmentation(min_contiguous_gib: float = 4.0, is_uma: bool | None = None) -> dict[str, Any]:
     buddy = Path("/proc/buddyinfo")
     if not buddy.is_file():
         return {"checked": False, "warning": None}
     page_size = os.sysconf("SC_PAGE_SIZE") if hasattr(os, "sysconf") else 4096
     parsed = parse_buddyinfo_2mib_mib(buddy.read_text(encoding="utf-8", errors="replace"), page_size)
     gib = parsed["contiguous_2mib_mib"] / 1024.0
+    meminfo = _read_meminfo_gib()
     warning = None
-    if gib < min_contiguous_gib:
+    if gib < min_contiguous_gib and is_uma is not False:
+        base_kib = max(1, page_size // 1024)
+        cache_hint = ""
+        if meminfo.get("cached", 0.0) >= 2.0:
+            cache_hint = f" (clean page cache={meminfo['cached']:.1f} GiB, MemAvailable={meminfo.get('memavailable', 0.0):.1f} GiB)"
         warning = (
-            f"Low contiguous >=2 MiB physical memory ({gib:.2f} GiB < {min_contiguous_gib:.1f} GiB); "
-            "large KV pools on UMA hosts may degrade to 4 KiB pages (3x-15x TLB regression)."
+            f"Low contiguous >=2 MiB physical memory ({gib:.2f} GiB < {min_contiguous_gib:.1f} GiB){cache_hint}; "
+            f"large KV pools on UMA hosts may degrade to {base_kib} KiB base pages (3x-15x TLB regression)."
         )
-    return {"checked": True, "contiguous_2mib_gib": round(gib, 2), "warning": warning, "details": parsed}
+    return {
+        "checked": True,
+        "is_uma": is_uma,
+        "contiguous_2mib_gib": round(gib, 2),
+        "meminfo_gib": meminfo,
+        "warning": warning,
+        "details": parsed,
+    }
 
 
 def run_doctor(
@@ -63,18 +237,37 @@ def run_doctor(
     warnings: list[str] = []
     errors: list[str] = []
 
-    # 1. Runtime binary + 6-Verb Control Plane contract check
+    # 1. Runtime binary + 6-Verb Control Plane contract check (strict typing & parity)
     contract_info: dict[str, Any] = {"available": adapter.binary_exists(), "binary": det.binary}
     if adapter.binary_exists():
         res = adapter.run_json(adapter.cmd_contract(), timeout=10)
-        if res.returncode == 0 and res.parsed:
-            cp_ver = int(res.parsed.get("control_plane_version", 0))
-            contract_info["contract"] = res.parsed
-            contract_info["compatible"] = cp_ver >= CONTROL_PLANE_MIN_VERSION
-            if not contract_info["compatible"]:
-                errors.append(
-                    f"Runtime `{det.binary}` control_plane_version={cp_ver} < required {CONTROL_PLANE_MIN_VERSION}"
+        if res.returncode == 0 and isinstance(res.parsed, dict):
+            parsed = res.parsed
+            raw_ver = parsed.get("control_plane_version")
+            cp_ver = raw_ver if (isinstance(raw_ver, int) and not isinstance(raw_ver, bool)) else None
+            contract_info["contract"] = parsed
+            c_errors: list[str] = []
+            if cp_ver is None or cp_ver < CONTROL_PLANE_MIN_VERSION:
+                c_errors.append(
+                    f"Runtime `{det.binary}` control_plane_version={raw_ver!r} < required {CONTROL_PLANE_MIN_VERSION}"
                 )
+            rt_name = parsed.get("runtime")
+            if rt_name is not None and rt_name != det.runtime:
+                c_errors.append(f"Runtime contract mismatch: expected runtime `{det.runtime}`, got `{rt_name}`")
+            sv = parsed.get("schema_version")
+            if sv is not None and str(sv) != str(det.schema_version):
+                c_errors.append(
+                    f"Runtime contract schema_version mismatch: expected `{det.schema_version}`, got `{sv}`"
+                )
+            if det.runtime == "kaze-edge":
+                abi_v = parsed.get("cpu_abi_version")
+                ctx_b = parsed.get("cpu_ctx_bytes")
+                if abi_v is not None and (isinstance(abi_v, bool) or abi_v != 1):
+                    c_errors.append(f"Unsupported kaze-edge cpu_abi_version={abi_v!r} (expected 1)")
+                if ctx_b is not None and (isinstance(ctx_b, bool) or ctx_b != 112):
+                    c_errors.append(f"Unsupported kaze-edge cpu_ctx_bytes={ctx_b!r} (expected 112)")
+            contract_info["compatible"] = len(c_errors) == 0
+            errors.extend(c_errors)
         else:
             contract_info["compatible"] = False
             errors.append(
@@ -101,16 +294,28 @@ def run_doctor(
     if forbidden_dirs:
         warnings.append(f"Forbidden vendor paths present ({', '.join(forbidden_dirs)}); Kaze model packages follow Zero-Vendor.")
 
-    # 5. GPU & UMA fragmentation check
+    # 5. Host platform, GPU & UMA fragmentation check
+    host_info = _check_host_platform()
+    ml = host_info.get("memlock", {})
+    if ml.get("checked") and not ml.get("unlimited") and int(ml.get("soft_bytes", 0)) < 64 * 1024 * 1024:
+        warnings.append(
+            f"Low `ulimit -l` ({int(ml.get('soft_bytes', 0)) // (1024 * 1024)} MiB); "
+            "Pin-After-Fill (`cuMemHostRegister`) bypasses `mlock`, but `io_uring`/pinned tests may benefit from higher memlock limits."
+        )
+
     gpu_info: dict[str, Any] = {"skipped": skip_gpu}
     if not skip_gpu:
         gpu_info = query_gpu_processes(gpu_ids)
         if gpu_info.get("ok") and gpu_info.get("processes"):
             warnings.append(f"Active external GPU processes detected: {len(gpu_info['processes'])}")
 
-    uma_info = _check_uma_fragmentation()
+    is_uma = _detect_is_uma(machine_toml, hw_profile_json, skip_gpu)
+    uma_info = _check_uma_fragmentation(is_uma=is_uma)
     if uma_info.get("warning"):
         warnings.append(str(uma_info["warning"]))
+
+    anchor_dir = kaze_dir / "anchor"
+    anchor_exists = anchor_dir.is_dir() and any(anchor_dir.iterdir())
 
     return {
         "ok": len(errors) == 0,
@@ -118,10 +323,11 @@ def run_doctor(
         "detection": det.to_dict(),
         "contract": contract_info,
         "git": git_info,
+        "host": host_info,
         "venv_python": str(venv_py) if venv_py.is_file() else None,
         "machine_toml": str(machine_toml) if machine_toml.is_file() else None,
         "hw_profile_json": str(hw_profile_json) if hw_profile_json.is_file() else None,
-        "anchor_exists": (kaze_dir / "anchor").is_dir(),
+        "anchor_exists": anchor_exists,
         "locks": [str(p) for p in locks],
         "gpu": gpu_info,
         "uma_2mib": uma_info,

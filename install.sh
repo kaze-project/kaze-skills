@@ -50,10 +50,16 @@ done
 
 # 2. Install kaze-kit CLI (uv tool first, else isolated venv immune to PEP 668 EXTERNALLY-MANAGED).
 if [ "$INSTALL_CLI" -eq 1 ]; then
+  CLI_INSTALLED=0
   if command -v uv >/dev/null 2>&1; then
     echo "[kaze-skills] Installing kaze-kit CLI via uv tool install -e ..."
-    uv tool install --force -e "$REPO_DIR"
-  elif command -v python3 >/dev/null 2>&1; then
+    if uv tool install --force -e "$REPO_DIR"; then
+      CLI_INSTALLED=1
+    else
+      echo "[kaze-skills] Warning: uv tool install failed; falling back to isolated python3 venv..." >&2
+    fi
+  fi
+  if [ "$CLI_INSTALLED" -eq 0 ] && command -v python3 >/dev/null 2>&1; then
     VENV_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/kaze-skills/venv"
     BIN_DIR="$HOME/.local/bin"
     echo "[kaze-skills] Installing kaze-kit CLI into isolated venv ($VENV_DIR) ..."
@@ -64,15 +70,16 @@ if [ "$INSTALL_CLI" -eq 1 ]; then
     if "$VENV_DIR/bin/python" -m pip install --no-build-isolation --no-deps -e "$REPO_DIR" >/dev/null 2>&1; then
       ln -sfn "$VENV_DIR/bin/kaze-kit" "$BIN_DIR/kaze-kit"
       echo "[kaze-skills] linked $BIN_DIR/kaze-kit -> $VENV_DIR/bin/kaze-kit"
+      CLI_INSTALLED=1
     elif "$VENV_DIR/bin/python" -m pip install -e "$REPO_DIR"; then
       ln -sfn "$VENV_DIR/bin/kaze-kit" "$BIN_DIR/kaze-kit"
       echo "[kaze-skills] linked $BIN_DIR/kaze-kit -> $VENV_DIR/bin/kaze-kit"
-    else
-      echo "[kaze-skills] Warning: kaze-kit CLI install failed (offline host or missing setuptools/venv). Skills are installed; re-run with --no-cli or install uv." >&2
-      exit 1
+      CLI_INSTALLED=1
     fi
-  else
-    echo "[kaze-skills] Warning: neither uv nor python3 found; skipped kaze-kit CLI install" >&2
+  fi
+  if [ "$CLI_INSTALLED" -eq 0 ]; then
+    echo "[kaze-skills] Error: kaze-kit CLI install failed (missing uv/python3 or offline setuptools/venv). Skills are installed; re-run with --no-cli or install uv." >&2
+    exit 1
   fi
 fi
 

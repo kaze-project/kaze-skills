@@ -35,9 +35,10 @@ kaze-kit campaign status
   serving traces exist (`<bin> serve --trace --trace-dir <dir>`), compile
   production-weighted `workloads/serve.toml` via `<bin> workload --manifest <m> --trace <dir> --out workloads/serve.toml --json`
   (verify `fidelity_pct`), commit on `main`, and keep `workloads/guard.toml` locked.
-  For edge traces with speculative rounds, add `--spec-tokens <ids.json>` using
-  representative, shareable IDs. Keep G4's guard file present and independently pinned.
-  Otherwise start from the Bringup synthetic `workloads/{serve,guard}.toml`.
+  Without traces, start from the Bringup synthetic `workloads/{serve,guard}.toml`.
+  For edge speculation read [the replay protocol](references/speculative-benchmarks.md).
+  Use `forced` for controlled system tuning and `natural` with `--spec-objective algorithm`
+  for algorithm changes. Keep positive-weight long-context and batch guards pinned.
 - If no active run exists -> run `kaze-kit campaign init --gpu 0 --hours <H> --weights <w>`
   (creates `.kaze/optimize/runs/<run-id>/` + `current` pointer; never clobbers prior runs).
 - Campaign weight paths resolve from the primary package directory. Keep the ordered GPU

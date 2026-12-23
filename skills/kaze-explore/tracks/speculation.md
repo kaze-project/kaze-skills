@@ -40,7 +40,7 @@ $$
 
 ## Phase 2: Production Round Kernels & Lossless Verification
 
-1. Ship behind reversible `--spec-mode linear` rollback flag.
+1. Keep a reversible baseline program or manifest. On edge, use `--spec-objective algorithm` for `gate g4` or `campaign init`. Require `natural` acceptance on held-out prompts, compare `effective_tok_s` and check real trajectories. Forced lengths hold acceptance constant and cannot measure this track's gain. Exclude `raw_verify` from both workloads.
 2. Verify L0 rollback + null-slot isolation + $\chi^2$ / TVD stochastic parity,
    `<bin> test logits check --rows R`, `--screen-first` ABBA, and real L2
    `mean_accept_len` + `effective_tok_s` across both `T = 0` and `T > 0`.

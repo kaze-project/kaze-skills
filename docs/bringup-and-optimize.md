@@ -54,10 +54,18 @@ Offline benchmarks must track real serving cost without Goodhart drift:
 
 | Stage | `kaze-core` (Datacenter · High-Concurrency / PD) | `kaze-edge` (Single-Host 5-Tier · VRAM/VMM/DRAM/NVMe) |
 | --- | --- | --- |
-| **Phase A · Bringup (Synthetic)** | Role-aware `[[sweep]]` grid in `workloads/serve.toml` (Unified: `groups` ladder + heterogeneous `context = [[...]]` + `chunk` mix; PD Prefill-only: `chunk` × multi-context; PD Decode-only: high-`groups` + speculative `rows`). Dual-boundary `guard.toml` (`max_context` AND `max_seqs`/heterogeneous). | Fixed representative `prefill` + low-concurrency `decode` `[[scenarios]]` in `workloads/serve.toml`, strictly ordered by non-decreasing `context * seqs` (zero mid-pass VMM/expert-cache churn); `guard.toml` pinned directly at inclusive `max_context` (`1 <= context <= max_context`). |
+| **Phase A · Bringup (Synthetic)** | Role-aware `[[sweep]]` grid in `workloads/serve.toml` (Unified: `groups` ladder + heterogeneous `context = [[...]]` + `chunk` mix; PD Prefill-only: `chunk` × multi-context; PD Decode-only: high-`groups` + speculative `rows`). Dual-boundary `guard.toml` (`max_context` AND `max_seqs`/heterogeneous). | Use `[[scenarios]]` ordered by non-decreasing `context * seqs`. Include single and batched decode where supported. Guard the longest context, largest batch and their feasible combination under page and token budgets. |
 | **Phase B · Optimize (Trace-Derived)** | Capture live Parquet traces (`kaze-core serve --trace --trace-dir <dir>`), compile real-weighted `serve.toml` via `kaze-core workload --manifest <m> --trace <dir>/rank=0 --out workloads/serve.toml --json`, verify `fidelity_pct`, and lock on `main` prior to `campaign init`. | Capture zero-privilege live traces (`kaze-edge serve --trace --trace-dir <dir>` incl. 5-tier VMM/expert-cache/PCIe/NVMe metrics), compile `context * seqs`-sorted real-weighted `serve.toml` via `kaze-edge workload --manifest <m> --trace <dir> --out workloads/serve.toml --json`, and lock on `main`. |
 
-For speculative edge traces, add `--spec-tokens <ids.json>` to the workload command. The JSON array must cover `max(context - K, 1)` tokens for each bucket. The resulting workload includes those IDs. Choose data appropriate for the repository. G4 runs the serving objective and requires a separate guard workload.
+### Choosing a speculative benchmark
+
+For edge system tuning, compile a trace directly. With exact acceptance counts the default `forced` replay needs no token IDs. A calibrated mean or distribution controls the number of tokens advanced per sequence. Compare `simulated_tok_s` under the same schedule and check held-out traffic before claiming a serving gain.
+
+For a draft or acceptance algorithm change, add `--spec-tokens <ids.json>` to the workload command and `--spec-objective algorithm` to `campaign init` or standalone `gate g4`. This requires a positive-weight `natural` speculative scenario in the serving workload. Only natural replay needs representative prompts. `raw_verify` is diagnostic and cannot pass the gate. See [the replay protocol](../skills/kaze-optimize/references/speculative-benchmarks.md).
+
+G4 requires both workloads. On edge, each positive-weight guard scenario must stay inside the regression limit even if the aggregate improves. Preserve the batch and long-context guards when replacing the serving objective with production traces.
+
+### Campaign state and recovery
 
 Relative weight paths are anchored at campaign initialization against the primary repository. The GPU list preserves the submitted device order. Locks are taken in a canonical order even when the runtime mapping is reversed. Pass the chosen build directory to `kaze-kit gate g1 --kernels <target_dir>`.
 

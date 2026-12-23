@@ -52,6 +52,7 @@ class KazeEdgeAdapter(RuntimeAdapter):
                 "references/arch_cheatsheet.md",
             ],
             "kaze-optimize": [
+                "references/speculative-benchmarks.md",
                 "references/macro_lhf_checklist.md",
                 "references/dispatch_and_concurrency.md",
                 "references/ralph_epoch_guide.md",

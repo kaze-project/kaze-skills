@@ -21,7 +21,7 @@ Order every check strictly by ascending `Cost / P(catch)`:
    - `<bin> bench --compare <cand> --workload workloads/serve.toml --screen-first --fail-on-dropped --json`
    - Rejects clear losers after Round 1; passes reuse Round 1 seamlessly into G4 with 0 wasted overhead.
 5. **G4 · Authoritative ABBA + Guard (2–5 min)**:
-   - G4 requires `workloads/guard.toml` by default. Pass `--guard <path>` for a different pinned regression workload. Missing guard data fails the gate.
+   - G4 requires `workloads/guard.toml` by default. Pass `--guard <path>` for a different pinned regression workload. Missing guard data fails the gate. Edge checks every positive-weight guard against the regression limit, including batched and long-context cases. Edge algorithm comparisons require `--spec-objective algorithm` and a positive-weight natural speculative scenario in the serving workload.
    - Single-process `serve.toml` (2 rounds) + `guard.toml` (1 round) with Anti-Goodhart assertions (`dropped == 0`, `effective_context == ref`, `effective_seqs == ref`, `vram_static_mib`, isolated `rss_mib`, `load_ms`; fail-closed on missing or non-finite JSON fields).
 6. **G5 · Full Golden Anchor & Built-In L1 Invariants I1–I5 (3–8 min)**:
    - Full `<bin> test logits check` (all anchor prompts) + `<bin> test invariants --json`:

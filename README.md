@@ -21,7 +21,7 @@ Official agent skills and deterministic engineering harness (`kaze-kit`) for the
 
 Use one ordered `--gpu` selection for build, generation, G0 and execution. Indices refer to the devices visible to the parent process. G1 runs inside its own lease and restricts CUDA visibility to that selection. Use `kaze-kit gate g1 --gpu 0 --kernels <target_dir>` to select a particular build or `--cpu-only` for CPU tests.
 
-Edge campaigns require both serving and guard workloads. For traces containing speculative rounds, pass `--spec-tokens <ids.json>` to `kaze-edge workload`. Use shareable token IDs because the compiler embeds them in the generated TOML. See [the gate and recovery guide](docs/bringup-and-optimize.md).
+Edge campaigns benchmark a serving workload and a separate regression guard. See [choosing a speculative benchmark](docs/bringup-and-optimize.md#choosing-a-speculative-benchmark).
 
 ## Visual Documentation & Guides (`docs/`)
 

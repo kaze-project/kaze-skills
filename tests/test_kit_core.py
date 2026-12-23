@@ -1250,6 +1250,15 @@ class TestProfileAndTrace(unittest.TestCase):
     def test_static_audit_ptxas_empty_lmem_and_4col_objdump_isa(self) -> None:
         # Empty inputs fail closed
         self.assertFalse(audit_ptxas_and_sass("", "", forbidden_sass=[r"\bUTMALDG\b"])["pass"])
+        # One entry has two headers. Recompiling it still produces a second record.
+        entry = "Compiling entry function 'step'\nFunction properties for step\n"
+        entries = audit_ptxas_and_sass(
+            entry + "Used 10 registers\n" + entry + "Used 14 registers\n"
+            "Function properties for helper\nUsed 6 registers\n"
+        )
+        self.assertEqual([(k["kernel"], k["regs"]) for k in entries["kernels"]],
+                         [("step", 10), ("step", 14), ("helper", 6)])
+
         # Non-inlined device function `Function properties for` + `bytes lmem` caught
         ptxas = (
             "Function properties for dev_helper\n"

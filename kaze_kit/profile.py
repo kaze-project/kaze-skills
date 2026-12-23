@@ -140,13 +140,20 @@ def audit_ptxas_and_sass(
     if forbidden_sass and not sass_text.strip():
         violations.append({"code": "EMPTY_SASS_INPUT", "detail": "--forbid-sass requested but SASS input is empty."})
 
-    cur_kernel = "<unknown>"
+    pending_entry: str | None = None
     cur_rec: dict[str, Any] | None = None
 
     for line in ptxas_log.splitlines():
         m_fn = _PTXAS_FUNC_RE.search(line)
         if m_fn:
-            cur_kernel = m_fn.group(1) or m_fn.group(2)
+            entry, properties = m_fn.groups()
+            # ptxas normally prints both headers for one entry. Keep a new
+            # compilation of the same name (e.g. for another target) separate.
+            if properties is not None and properties == pending_entry:
+                pending_entry = None
+                continue
+            pending_entry = entry
+            cur_kernel = entry or properties
             cur_rec = {"kernel": cur_kernel, "stack_bytes": 0, "spill_stores": 0, "spill_loads": 0, "lmem_bytes": 0, "regs": 0}
             kernels.append(cur_rec)
             continue

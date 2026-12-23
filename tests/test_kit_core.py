@@ -1211,6 +1211,15 @@ class TestFourModalRooflineAndCalibrate(unittest.TestCase):
         self.assertEqual(by_name["nvme_spill"]["engine"], "nvme")
         self.assertAlmostEqual(by_name["nvme_spill"]["floor_ms"], 1.0, places=3)
 
+        # A baseline target does not have a required vector opcode.
+        scalar = " 0:\t90\tnop\n"
+        export = "0000000000001000 T kaze_edge_cpu_abi_version\n"
+        self.assertTrue(audit_cpu_so_text(export, scalar, expected_isa="scalar", base_family=True)["pass"])
+        self.assertFalse(audit_cpu_so_text(export, "", expected_isa="scalar")["pass"])
+        self.assertFalse(audit_cpu_so_text("", scalar, expected_isa="scalar")["pass"])
+        self.assertFalse(audit_cpu_so_text(export + " U malloc\n", scalar, expected_isa="scalar")["pass"])
+        self.assertFalse(audit_cpu_so_text(export, scalar, expected_isa="scalar", forbidden_isa=["nop"])["pass"])
+
         # 2) SIMD regex hardening (`avx2` rejects scalar XMM FMA, `neon` rejects scalar fmul/fadd, `dotprod`, `sve2` rejects NEON/SVE1)
         nm_ok = "0000000000001000 T kaze_edge_cpu_abi_version\n"
         self.assertTrue(audit_cpu_so_text(nm_ok, " 0:\tc4\tvfmadd231ps %ymm0,%ymm1,%ymm2\n", expected_isa="avx2")["pass"])

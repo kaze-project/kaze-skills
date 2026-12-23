@@ -135,8 +135,9 @@ class TestCrossRepoTriadIntegration(unittest.TestCase):
 
             # Audit compiled .so with `kaze_kit.profile.audit_cpu_so_file`.
             if shutil.which("nm") and shutil.which("objdump"):
-                audit = audit_cpu_so_file(so_with_hdr)
-                self.assertTrue(audit["pass"], audit)
+                for isa in (None, "scalar"):
+                    audit = audit_cpu_so_file(so_with_hdr, expected_isa=isa)
+                    self.assertTrue(audit["pass"], audit)
 
             # Build a pure-CPU edge-1 manifest referencing example_cpu.so and verify with `--check-abi --json`.
             import hashlib

@@ -241,7 +241,9 @@ def audit_cpu_so_text(
                     inst_lines.append(raw_inst)
     inst_blob = "\n".join(inst_lines) if inst_lines else objdump_output
 
-    if expected_isa:
+    # The template's scalar target has no mandatory SIMD family. Its ABI,
+    # disassembly and any explicit forbidden instructions are still checked.
+    if expected_isa and expected_isa != "scalar":
         if expected_isa not in SIMD_MNEMONIC_PATTERNS:
             violations.append({"code": "UNKNOWN_EXPECTED_ISA", "expected_isa": expected_isa})
         else:

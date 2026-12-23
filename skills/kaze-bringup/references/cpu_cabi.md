@@ -30,4 +30,5 @@ Matches live `<kaze_edge_cpu_abi.h>` byte-for-byte (`sizeof(KazeCpuCtx) == 112`,
      ```bash
      kaze-kit profile static-audit --cpu-so artifacts/kernels/<target>/<kernel>.so --cpu-isa <isa>
      ```
+   - For the baseline build, `--cpu-isa scalar` checks the ABI export, disassembly and forbidden symbols without requiring a vector opcode. Pass `--forbid-isa` for any additional instruction restrictions.
    - Functional `--cpu-only` unit tests run lock-free (`CpuAbiRunner` in `tests/unit/harness.py`); timed CPU GEMM/bandwidth microbenchmarks MUST hold `kaze-kit lock --gpu 0 --host-bench`.

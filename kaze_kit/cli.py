@@ -259,7 +259,8 @@ def build_parser() -> argparse.ArgumentParser:
     sp_sa.add_argument("--sass", type=Path, default=None)
     sp_sa.add_argument("--forbid-sass", action="append", default=[])
     sp_sa.add_argument("--cpu-so", type=Path, default=None)
-    sp_sa.add_argument("--cpu-isa", default=None)
+    sp_sa.add_argument("--cpu-isa", default=None,
+                       help="Required SIMD tier, or scalar for the baseline without a SIMD requirement")
     sp_sa.add_argument(
         "--base-family",
         action="store_true",

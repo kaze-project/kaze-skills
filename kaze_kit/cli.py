@@ -31,6 +31,7 @@ from .campaign import (
     write_handoff,
 )
 from .doctor import run_doctor
+from .speculation import SPEC_OBJECTIVES
 from .gate import (
     GateVerdict,
     run_g0_static,
@@ -224,6 +225,8 @@ def build_parser() -> argparse.ArgumentParser:
     g4.add_argument("--no-screen-first", action="store_true")
     g4.add_argument("--min-gain-pct", type=float, default=0.5)
     g4.add_argument("--allow-neutral-warm", action="store_true")
+    g4.add_argument("--spec-objective", choices=SPEC_OBJECTIVES, default="system",
+                    help="Edge only. Algorithm changes require natural speculative acceptance.")
 
     g5 = g_sub.add_parser("g5", help="G5: built-in L1 invariants I1-I5 + full golden anchor")
     g5.add_argument("--repo", type=Path, default=Path("."))
@@ -300,6 +303,8 @@ def build_parser() -> argparse.ArgumentParser:
     c_init.add_argument("--weights", action="append", default=[])
     c_init.add_argument("--serve-workload", default="workloads/serve.toml")
     c_init.add_argument("--guard-workload", default="workloads/guard.toml")
+    c_init.add_argument("--spec-objective", choices=SPEC_OBJECTIVES, default="system",
+                        help="Pin system performance or natural draft/acceptance algorithm evaluation.")
     c_init.add_argument("--run-id", default=None)
     c_init.add_argument("--runtime", choices=("kaze-core", "kaze-edge"), default=None)
     c_init.add_argument("--kl", type=float, default=None)
@@ -552,6 +557,7 @@ def _dispatch(args: argparse.Namespace) -> int:
                 screen_first=not args.no_screen_first,
                 min_gain_pct=args.min_gain_pct,
                 allow_neutral_warm=args.allow_neutral_warm,
+                spec_objective=args.spec_objective,
             )
         else:
             anchor = _resolve_repo_path(repo_root, args.anchor) if args.anchor else (main_repo / KAZE_DIR / ANCHOR_SUBDIR)
@@ -676,6 +682,7 @@ def _dispatch(args: argparse.Namespace) -> int:
                     weights=args.weights,
                     serve_workload=args.serve_workload,
                     guard_workload=args.guard_workload,
+                    spec_objective=args.spec_objective,
                     run_id=args.run_id,
                     runtime_override=args.runtime,
                     kl_limit=args.kl,

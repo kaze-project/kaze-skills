@@ -93,6 +93,10 @@ class RuntimeAdapter(ABC):
         out_path: Path,
         *,
         spec_tokens: Path | None = None,
+        spec_acceptance: str | None = None,
+        mean_accept_length: float | None = None,
+        accept_length_probs: list[float] | None = None,
+        acceptance_seed: int | None = None,
         gpu: int | str | None = None,
     ) -> list[str]:
         cmd = [
@@ -107,10 +111,19 @@ class RuntimeAdapter(ABC):
             "--json",
             *self._machine_args(),
         ]
-        if spec_tokens is not None:
+        if any(v is not None for v in (spec_tokens, spec_acceptance, mean_accept_length, accept_length_probs, acceptance_seed)):
             if self.runtime_name != "kaze-edge":
-                raise ValueError("--spec-tokens requires kaze-edge")
-            cmd += ["--spec-tokens", str(spec_tokens)]
+                raise ValueError("speculative workload flags require kaze-edge")
+            if spec_tokens is not None:
+                cmd += ["--spec-tokens", str(spec_tokens)]
+            if spec_acceptance is not None:
+                cmd += ["--spec-acceptance", spec_acceptance]
+            if mean_accept_length is not None:
+                cmd += ["--mean-accept-length", str(mean_accept_length)]
+            if accept_length_probs is not None:
+                cmd += ["--accept-length-probs", ",".join(map(str, accept_length_probs))]
+            if acceptance_seed is not None:
+                cmd += ["--acceptance-seed", str(acceptance_seed)]
         if gpu is not None and self.runtime_name == "kaze-edge":
             cmd += ["--gpu", self._gpu_arg(gpu)]
         return cmd

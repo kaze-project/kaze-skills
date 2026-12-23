@@ -15,6 +15,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import tomllib
 import unittest
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -33,6 +34,7 @@ from kaze_kit.gate import (  # noqa: E402
     validate_logits_verdict,
 )
 from kaze_kit.profile import audit_cpu_so_file  # noqa: E402
+from kaze_kit.speculation import validate_edge_workload  # noqa: E402
 from kaze_kit.roofline import analyze_roofline, load_hardware_ceilings  # noqa: E402
 
 
@@ -476,6 +478,53 @@ class TestCrossRepoTriadIntegration(unittest.TestCase):
                 ],
             })[0]
         )
+
+
+    def test_5_speculative_contract_before_gpu_loading(self) -> None:
+        sys.path.insert(0, str(EDGE_TPL / "scripts"))
+        try:
+            from gen.workloads import validate_acceptance
+        finally:
+            sys.path.remove(str(EDGE_TPL / "scripts"))
+        adapter = get_adapter(EDGE_TPL)
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            ref = root / "ref.toml"
+            cand = root / "cand.toml"
+            header = '[[scenarios]]\nname="spec"\nphase="spec_decode"\nrows=4\ncontext=8\n'
+            forced = header + 'acceptance="forced"\nmean_accept_length=2.5\n'
+            natural = header + 'acceptance="natural"\nprompt="held out input"\n'
+            raw = header + 'acceptance="raw_verify"\n'
+            ref.write_text(forced)
+            validate_acceptance(tomllib.loads(forced)["scenarios"][0])
+            validate_edge_workload(ref)
+            args = adapter.cmd_bench_compare(
+                root / "a.json", root / "b.json", root, root, ref, [], screen_first=False,
+                extra_args=["--compare-workload", str(cand)],
+            )
+            # Distinct valid controls must be rejected before either manifest is opened.
+            for other, reason in [
+                (forced + "acceptance_seed=1\n", "forced replay schedule mismatch"),
+                (natural, "acceptance mode mismatch"), (raw, "acceptance mode mismatch"),
+            ]:
+                cand.write_text(other)
+                validate_acceptance(tomllib.loads(other)["scenarios"][0])
+                if other == raw:
+                    with self.assertRaisesRegex(ValueError, "raw_verify"):
+                        validate_edge_workload(cand)
+                else:
+                    validate_edge_workload(cand)
+                result = self._run_edge(args[1:], cwd=root)
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertIn(reason, json.loads(result.stdout)["error"])
+            for options in (dict(mean_accept_length=2.5), dict(accept_length_probs=[0, 0.5, 0.5, 0])):
+                command = adapter.cmd_workload_from_trace(
+                    root / "absent.json", root, ref, spec_acceptance="raw_verify", acceptance_seed=0, **options,
+                )
+                result = self._run_edge(command[1:], cwd=root)
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertIn("only forced acceptance", json.loads(result.stdout)["error"])
+                self.assertEqual(ref.read_text(), forced)
 
 
 if __name__ == "__main__":

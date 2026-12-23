@@ -437,12 +437,15 @@ def init_campaign(
     run_id: str | None = None,
     runtime_override: str | None = None,
     kl_limit: float | None = None,
+    spec_objective: str = "system",
 ) -> dict[str, Any]:
     repo = resolve_main_repo(repo)
     det = detect_runtime(repo, runtime_override=runtime_override)
     if det.runtime == "kaze-edge":
-        for path in (serve_workload, guard_workload):
-            validate_edge_workload(repo / path)
+        validate_edge_workload(repo / serve_workload, spec_objective=spec_objective)
+        validate_edge_workload(repo / guard_workload, spec_objective=spec_objective, guard=True)
+    elif spec_objective != "system":
+        raise ValueError("--spec-objective algorithm requires kaze-edge")
     gpu_ids = parse_gpu_ids(gpu)
     ensure_lockfiles(repo, gpu_ids, host_bench=True)
 
@@ -475,6 +478,7 @@ def init_campaign(
         "weights": [str((repo / Path(w).expanduser()).resolve()) for w in weights or []],
         "serve_workload": serve_workload,
         "guard_workload": guard_workload,
+        "spec_objective": spec_objective,
         "anchor_dir": str(anchor_dir),
         "anchor_hashes": _snapshot_anchor_hashes(anchor_dir),
         "kl_limit": kl_limit,
@@ -1451,6 +1455,7 @@ def _land_next_sync(
                 gpu=gpu_spec,
                 screen_first=True,
                 allow_neutral_warm=bool(item.get("allow_neutral_warm")),
+                spec_objective=config.get("spec_objective", "system"),
             )
             if not g4.passed:
                 raise RuntimeError(f"G3/G4:{g4.reason}")

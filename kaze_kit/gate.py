@@ -16,10 +16,10 @@ from pathlib import Path
 import subprocess
 import sys
 import time
-import tomllib
 from typing import Any
 
 from . import KAZE_DIR, MACHINE_FILE
+from .speculation import EdgeScenario, check_edge_report, validate_edge_workload
 from .adapters import get_adapter
 from .adapters.base import RuntimeAdapter
 from .lock import acquire_lease, format_gpu_spec, parse_gpu_ids, resolve_main_repo, visible_gpu_selectors
@@ -97,6 +97,7 @@ def validate_bench_compare_anti_goodhart(
     max_guard_regress_pct: float = 1.5,
     allow_neutral_warm: bool = False,
     is_guard: bool = False,
+    expected_edge: dict[str, EdgeScenario] | None = None,
 ) -> tuple[bool, str, dict[str, Any]]:
     """Fail-closed Anti-Goodhart checks on `<bin> bench --compare --json` output (v1 contract)."""
     if not isinstance(payload, dict) or not payload:
@@ -116,6 +117,23 @@ def validate_bench_compare_anti_goodhart(
             "screen_rejected",
             {"delta_pct": _as_finite_float(payload.get("delta_pct")), "screen_only": True},
         )
+
+    if expected_edge is not None:
+        issue = check_edge_report(payload, expected_edge, max_guard_regress_pct if is_guard else None)
+        if issue:
+            if issue.startswith("guard_scenario_regressed:"):
+                # Keep the observed slowdown and pass-to-pass spread together for diagnosis.
+                keys = ("delta_pct", "ref_spread_pct", "cand_spread_pct", "ref_cv_pct", "cand_cv_pct")
+                regressions = {}
+                for row in payload["scenarios"]:
+                    if not isinstance(row, dict) or not isinstance(row.get("name"), str):
+                        continue
+                    sc = expected_edge.get(row["name"])
+                    delta = _as_finite_float(row.get("delta_pct"))
+                    if sc and sc.weight > 0 and delta is not None and delta < -max_guard_regress_pct:
+                        regressions[row["name"]] = {key: _as_finite_float(row.get(key)) for key in keys}
+                return False, issue, {"guard_regressions": regressions}
+            return False, issue, {}
 
     delta_pct = _as_finite_float(payload.get("delta_pct"))
     if delta_pct is None:
@@ -160,6 +178,9 @@ def validate_bench_compare_anti_goodhart(
         "ref_load_ms": ref.get("load_ms"),
         "cand_load_ms": cand.get("load_ms"),
     }
+
+    if expected_edge is not None:
+        metrics["acceptance_modes"] = {name: sc.mode for name, sc in expected_edge.items() if sc.mode is not None}
 
     if is_guard:
         if delta_pct < -abs(max_guard_regress_pct):
@@ -679,37 +700,6 @@ def run_g2_fast_correctness(
         return GateVerdict("G2", l_ok, l_reason, time.monotonic() - t0, {**s_det, **l_det})
 
 
-def validate_edge_workload(path: Path) -> None:
-    """Reject incomplete speculative scenarios before acquiring a GPU lease."""
-    with path.open("rb") as f:
-        scenarios = tomllib.load(f).get("scenarios")
-    if not isinstance(scenarios, list) or not scenarios or not all(isinstance(s, dict) for s in scenarios):
-        raise ValueError(f"{path} requires a non-empty [[scenarios]] array")
-    for sc in scenarios:
-        if sc.get("phase") != "spec_decode":
-            continue
-        label = f"{path} spec_decode scenario {sc.get('name')!r}"
-        ids = sc.get("tokens")
-        prompt = sc.get("prompt")
-        if "tokens" in sc and not isinstance(ids, list):
-            if type(ids) is not int or ids < 1 or ids != sc.get("rows", ids):
-                raise ValueError(f"{label} needs positive integer tokens matching rows or a list of token IDs")
-        if isinstance(ids, list):
-            if prompt is not None or not ids or any(type(t) is not int or not 0 <= t <= 0xFFFFFFFF for t in ids):
-                raise ValueError(f"{label} requires unsigned token IDs without a second prompt")
-        elif not isinstance(prompt, str) or not prompt.strip():
-            raise ValueError(f"{label} requires real tokens or prompt. Recompile traces with --spec-tokens")
-        width = sc.get("rows", ids if type(ids) is int else None)
-        context = sc.get("context", 16)
-        if type(context) is not int or context <= 0:
-            raise ValueError(f"{label} requires a positive context")
-        if width is not None:
-            if type(width) is not int or not 1 < width <= context:
-                raise ValueError(f"{label} requires 1 < rows <= context")
-            if isinstance(ids, list) and len(ids) < max(1, context - width):
-                raise ValueError(f"{label} needs at least {max(1, context - width)} real prompt tokens")
-
-
 def run_g3_g4_abba(
     repo: Path,
     adapter: RuntimeAdapter,
@@ -726,6 +716,7 @@ def run_g3_g4_abba(
     min_gain_pct: float = 0.5,
     max_guard_regress_pct: float = 1.5,
     allow_neutral_warm: bool = False,
+    spec_objective: str = "system",
 ) -> GateVerdict:
     t0 = time.monotonic()
     if not serve_workload.is_file():
@@ -734,10 +725,13 @@ def run_g3_g4_abba(
     if not guard_workload.is_file():
         return GateVerdict("G4", False, f"missing_guard_workload:{guard_workload}", time.monotonic() - t0)
 
+    expected: dict[str, dict[str, EdgeScenario]] = {}
+    if adapter.runtime_name != "kaze-edge" and spec_objective != "system":
+        return GateVerdict("G4", False, "spec_objective_requires_edge", time.monotonic() - t0)
     if adapter.runtime_name == "kaze-edge":
         for stage, workload in (("G3", serve_workload), ("G4", guard_workload)):
             try:
-                validate_edge_workload(workload)
+                expected[stage] = validate_edge_workload(workload, spec_objective=spec_objective, guard=stage == "G4")
             except (OSError, ValueError) as exc:
                 return GateVerdict(stage, False, f"invalid_workload:{exc}", time.monotonic() - t0)
 
@@ -782,6 +776,7 @@ def run_g3_g4_abba(
                 max_guard_regress_pct=max_guard_regress_pct,
                 allow_neutral_warm=allow_neutral_warm,
                 is_guard=False,
+                expected_edge=expected.get("G3"),
             )
             if not ok:
                 return GateVerdict(
@@ -835,6 +830,7 @@ def run_g3_g4_abba(
                 guard.parsed,
                 max_guard_regress_pct=max_guard_regress_pct,
                 is_guard=True,
+                expected_edge=expected.get("G4"),
             )
             if not g_ok:
                 return GateVerdict(
@@ -954,6 +950,7 @@ __all__ = [
     "run_g1_unit",
     "run_g2_fast_correctness",
     "run_g3_g4_abba",
+    "validate_edge_workload",
     "run_g5_milestone",
     "run_record_anchor",
     "validate_bench_compare_anti_goodhart",
